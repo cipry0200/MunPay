@@ -300,6 +300,8 @@ export class BackupCrypto implements IBackupCrypto {
       mode,
       exportedAt: basePayload.exportedAt,
       settings: sanitizeBackupSettings(basePayload.settings),
+      portalAccounts:
+        basePayload.formatVersion === 2 ? basePayload.portalAccounts : undefined,
       locations: basePayload.locations,
       transfers: basePayload.transfers.map(sanitizeBackupTransferForExport),
       documents,
@@ -312,7 +314,11 @@ export class BackupCrypto implements IBackupCrypto {
       importedStatementEntries:
         basePayload.formatVersion === 2 ? basePayload.importedStatementEntries : undefined,
       hiddenInvoices:
-        basePayload.formatVersion === 2 ? basePayload.hiddenInvoices : undefined
+        basePayload.formatVersion === 2 ? basePayload.hiddenInvoices : undefined,
+      advanceSources:
+        basePayload.formatVersion === 2 ? basePayload.advanceSources : undefined,
+      advanceAllocations:
+        basePayload.formatVersion === 2 ? basePayload.advanceAllocations : undefined
     };
 
     this.encryptToFile(payloadV2, passphrase, targetPath);

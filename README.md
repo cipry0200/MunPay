@@ -18,9 +18,9 @@ Ultimele kituri de instalare sunt disponibile în [GitHub Releases](https://gith
 
 | Sistem de operare | Fișier |
 | --- | --- |
-| **macOS Apple Silicon** (`M1` / `M2` / `M3` / `M4`) | `MunPay-0.4.2-mac-arm64.dmg` |
-| **macOS Intel** | `MunPay-0.4.2-mac-x64.dmg` |
-| **Windows 10 / 11** (`64-bit`) | `MunPay-0.4.2-win-x64.exe` |
+| **macOS Apple Silicon** (`M1` / `M2` / `M3` / `M4`) | `MunPay-0.5.0-mac-arm64.dmg` |
+| **macOS Intel** | `MunPay-0.5.0-mac-x64.dmg` |
+| **Windows 10 / 11** (`64-bit`) | `MunPay-0.5.0-win-x64.exe` |
 
 Consultă [Ghidul rapid de instalare și utilizare](docs/ghid-instalare-pastori.md) pentru pașii de instalare (inclusiv prima deschidere pe macOS/Windows fără certificat comercial plătit).
 

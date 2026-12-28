@@ -28,6 +28,7 @@ import {
   SecretVault,
   type SafeStorageBackend
 } from '../src/main/storage';
+import { LATEST_SCHEMA_VERSION } from '../src/main/storage/ledger-schema';
 
 const SYNTHETIC_SOURCE_IBAN = 'RO49AAAA1B31007593840000';
 const SYNTHETIC_GEORGE_USER = '77441122';
@@ -1691,7 +1692,7 @@ describe('10. SQLite migrations v1 -> v3 and v2 -> v3', () => {
     );
     checkDb.close();
 
-    expect(uv).toBe(9);
+    expect(uv).toBe(LATEST_SCHEMA_VERSION);
     expect(cols).toContain('proof_verification_method');
     expect(cols).toContain('bank_confirmed_at');
     expect(cols).toContain('bank_verified_at');
@@ -1728,7 +1729,7 @@ describe('10. SQLite migrations v1 -> v3 and v2 -> v3', () => {
     );
     checkDb.close();
 
-    expect(uv).toBe(9);
+    expect(uv).toBe(LATEST_SCHEMA_VERSION);
     expect(cols).toContain('proof_verification_method');
     expect(cols).toContain('bank_confirmed_at');
     expect(cols).toContain('bank_verified_at');

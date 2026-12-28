@@ -143,10 +143,13 @@ export class PortalHistoryImporter {
     this.throttleMs = deps.throttleMs ?? 200;
   }
 
-  private getEligibleInvoices(scope: PortalHistoryScope): InvoiceRecord[] {
+  private getEligibleInvoices(
+    scope: PortalHistoryScope,
+    portalAccountId?: string | null
+  ): InvoiceRecord[] {
     const now = this.now();
     return this.deps.ledger
-      .listInvoices()
+      .listInvoices(portalAccountId?.trim() || undefined)
       .filter(
         (inv) =>
           inv.isPaid &&
@@ -157,8 +160,11 @@ export class PortalHistoryImporter {
       .sort(compareInvoicesNewestFirst);
   }
 
-  preview(scope: PortalHistoryScope = 'all'): PortalHistoryImportPreview {
-    const eligible = this.getEligibleInvoices(scope);
+  preview(
+    scope: PortalHistoryScope = 'all',
+    portalAccountId?: string | null
+  ): PortalHistoryImportPreview {
+    const eligible = this.getEligibleInvoices(scope, portalAccountId);
 
     let alreadyInHistoryCount = 0;
     let newToImportCount = 0;
@@ -221,6 +227,7 @@ export class PortalHistoryImporter {
 
   async commit(options: {
     scope?: PortalHistoryScope;
+    portalAccountId?: string | null;
     downloadLocalPdfs?: boolean;
     onProgress?: (evt: PortalHistoryImportProgressEvent) => void;
   }): Promise<PortalHistoryImportResult> {
@@ -228,7 +235,7 @@ export class PortalHistoryImporter {
     const downloadLocalPdfs = Boolean(options.downloadLocalPdfs);
     const onProgress = options.onProgress;
     const nowIso = this.now().toISOString();
-    const eligible = this.getEligibleInvoices(scope);
+    const eligible = this.getEligibleInvoices(scope, options.portalAccountId);
 
     onProgress?.({
       stage: 'linking',

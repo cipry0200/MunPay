@@ -182,10 +182,12 @@ export function buildDemoCommunityReport(
       : null;
 
     let paidBani = 0n;
+    let coveredByAdvanceBani = 0n;
     let unpaidBani = 0n;
     let isPartialPaid = false;
     let isPaidEffective = false;
     let statusLabelRo: string;
+    const invAdvCovered = inv.advanceCoveredBani ? stringToBani(inv.advanceCoveredBani) : 0n;
 
     if (isOffsettingPair) {
       const peerMonth = offsetCounterpartMonth.get(inv.id)!;
@@ -202,6 +204,17 @@ export function buildDemoCommunityReport(
       paidBani = invBani;
       unpaidBani = 0n;
       statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
+    } else if (invAdvCovered > 0n) {
+      const clampedPaid = portalPaid < 0n ? 0n : portalPaid > invBani ? invBani : portalPaid;
+      paidBani = clampedPaid;
+      const headroom = invBani > clampedPaid ? invBani - clampedPaid : 0n;
+      coveredByAdvanceBani = invAdvCovered < headroom ? invAdvCovered : headroom;
+      unpaidBani =
+        invBani > clampedPaid + coveredByAdvanceBani
+          ? invBani - clampedPaid - coveredByAdvanceBani
+          : 0n;
+      isPartialPaid = unpaidBani > 0n;
+      statusLabelRo = unpaidBani === 0n ? 'Acoperită din avans' : 'Parțial din avans';
     } else if (inv.classification === 'PARTIAL_PAID' || portalPaid > 0n) {
       isPartialPaid = true;
       isPaidEffective = true;
@@ -248,6 +261,7 @@ export function buildDemoCommunityReport(
       paidAt,
       invoiceAmountBani: inv.sumaBani,
       paidToConferenceBani: baniToString(paidBani),
+      coveredByAdvanceBani: baniToString(coveredByAdvanceBani),
       unpaidBani: baniToString(unpaidBani),
       isPersonalLocation: isPersonal,
       isOffsettingPair,
@@ -275,21 +289,25 @@ export function buildDemoCommunityReport(
       invoiceCount: number;
       invoiced: bigint;
       paid: bigint;
+      advance: bigint;
       unpaid: bigint;
     }
   >();
 
   let totInvoiced = 0n;
   let totPaid = 0n;
+  let totAdvance = 0n;
   let totUnpaid = 0n;
 
   for (const r of rows) {
     const invB = stringToBani(r.invoiceAmountBani);
     const paidB = stringToBani(r.paidToConferenceBani);
+    const advB = stringToBani(r.coveredByAdvanceBani ?? '0');
     const unpaidB = stringToBani(r.unpaidBani);
 
     totInvoiced += invB;
     totPaid += paidB;
+    totAdvance += advB;
     totUnpaid += unpaidB;
 
     const gKey = `${r.period}::${r.portalAccountId}::${r.consumptionId}`;
@@ -298,6 +316,7 @@ export function buildDemoCommunityReport(
       existing.invoiceCount++;
       existing.invoiced += invB;
       existing.paid += paidB;
+      existing.advance += advB;
       existing.unpaid += unpaidB;
     } else {
       groupMap.set(gKey, {
@@ -308,6 +327,7 @@ export function buildDemoCommunityReport(
         invoiceCount: 1,
         invoiced: invB,
         paid: paidB,
+        advance: advB,
         unpaid: unpaidB
       });
     }
@@ -321,6 +341,7 @@ export function buildDemoCommunityReport(
     invoiceCount: g.invoiceCount,
     invoicedBani: baniToString(g.invoiced),
     paidToConferenceBani: baniToString(g.paid),
+    coveredByAdvanceBani: baniToString(g.advance),
     unpaidBani: baniToString(g.unpaid)
   }));
 
@@ -336,6 +357,7 @@ export function buildDemoCommunityReport(
       invoiceCount: rows.length,
       invoicedBani: baniToString(totInvoiced),
       paidToConferenceBani: baniToString(totPaid),
+      coveredByAdvanceBani: baniToString(totAdvance),
       unpaidBani: baniToString(totUnpaid)
     }
   };
@@ -523,6 +545,17 @@ export function createInitialDemoBundle(): DemoStateBundle {
         updatedAt: nowIso
       },
       {
+        id: 'demo-acc-personal',
+        label: 'Casa Parohială (Demo)',
+        email: 'personal.exemplu@muntenia.ro',
+        kind: 'personal',
+        hasStoredPassword: true,
+        lastSyncAt: nowIso,
+        lastAnafSyncAt: '2026-12-24 14:20:00',
+        createdAt: '2026-12-01T08:00:00Z',
+        updatedAt: nowIso
+      },
+      {
         id: 'demo-acc-imported',
         label: 'Cont importat din backup (Demo)',
         email: 'importat@local.invalid',
@@ -567,6 +600,24 @@ export function createInitialDemoBundle(): DemoStateBundle {
         sendReimbursementTemplate: true,
         dashboardBalanceBani: '18420',
         computedBalanceBani: '18420',
+        balanceReconciled: true,
+        lastSyncAt: nowIso,
+        updatedAt: nowIso
+      },
+      {
+        portalAccountId: 'demo-acc-personal',
+        consumptionId: '901',
+        name: 'Casa Parohială (Cont Personal Demo)',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'PERSONAL_NO_CASHIER',
+        cashierName: '',
+        cashierPhoneE164: '',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '14250',
+        computedBalanceBani: '14250',
         balanceReconciled: true,
         lastSyncAt: nowIso,
         updatedAt: nowIso
@@ -646,6 +697,72 @@ export function createInitialDemoBundle(): DemoStateBundle {
     ],
     invoices: [
       {
+        id: 'demo-acc-personal:901:99101',
+        portalAccountId: 'demo-acc-personal',
+        consumptionId: '901',
+        invoiceId: '99101',
+        locationName: 'Casa Parohială (Cont Personal Demo)',
+        providerName: 'ENGIE ROMANIA SA',
+        cif: 'RO13093222',
+        invoiceNumber: 'ENG-PERS-2026-01',
+        referintaConferinta: '90101',
+        issueDate: '2026-12-12',
+        dueDate: '2027-01-12',
+        sumaBani: '14250',
+        paidAmountBani: '0',
+        remainingBani: '14250',
+        currencyId: 'RON',
+        paidFlag: false,
+        paymentStatus: 0,
+        isPaid: false,
+        documentsBlobId: null,
+        hasAttachment: false,
+        opNumber: null,
+        opDate: null,
+        classification: 'PAYABLE',
+        blockingReason: null,
+        sharedSiblingLocations: [],
+        offsettingPairInvoiceIds: [],
+        destinationIban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        activeTransferId: null,
+        activeTransferStatus: null,
+        updatedAt: nowIso
+      },
+      {
+        id: 'demo-acc-personal:901:99102',
+        portalAccountId: 'demo-acc-personal',
+        consumptionId: '901',
+        invoiceId: '99102',
+        locationName: 'Casa Parohială (Cont Personal Demo)',
+        providerName: 'PPC ENERGIE SA',
+        cif: 'RO24387371',
+        invoiceNumber: 'PPC-PERS-2026-11',
+        referintaConferinta: '90102',
+        issueDate: '2026-11-10',
+        dueDate: '2026-12-10',
+        sumaBani: '8840',
+        paidAmountBani: '8840',
+        remainingBani: '0',
+        currencyId: 'RON',
+        paidFlag: true,
+        paymentStatus: 0,
+        isPaid: true,
+        documentsBlobId: '8801',
+        hasAttachment: false,
+        opNumber: 'OP-DEMO-P11',
+        opDate: '2026-11-14',
+        classification: 'PAID',
+        blockingReason: null,
+        sharedSiblingLocations: [],
+        offsettingPairInvoiceIds: [],
+        destinationIban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        activeTransferId: null,
+        activeTransferStatus: null,
+        updatedAt: nowIso
+      },
+      {
         id: 'demo-acc-biserici:235:90101',
         portalAccountId: 'demo-acc-biserici',
         consumptionId: '235',
@@ -709,6 +826,8 @@ export function createInitialDemoBundle(): DemoStateBundle {
         payEnabled: true,
         activeTransferId: null,
         activeTransferStatus: null,
+        advanceCoveredBani: '15000',
+        netToPayBani: '23860',
         updatedAt: nowIso
       },
       {
@@ -1541,6 +1660,44 @@ export function createInitialDemoBundle(): DemoStateBundle {
   snapshot.placeholderAccountsCount = snapshot.portalAccounts.filter(
     (a) => a.email.trim().toLowerCase() === 'importat@local.invalid'
   ).length;
+  snapshot.advanceSources = [
+    {
+      id: 'demo-adv-engie-235',
+      portalAccountId: 'demo-acc-biserici',
+      consumptionId: '235',
+      locationName: 'Biserica Adventistă Centru (Demo)',
+      providerName: 'ENGIE ROMANIA S.A. GAZE NATURALE',
+      sourceKind: 'manual_credit',
+      sourceInvoiceRecordId: null,
+      sourceInvoiceNumber: '',
+      sourceTransferId: null,
+      initialAmountBani: '50000',
+      consumedBani: '15000',
+      remainingBani: '35000',
+      note: 'Avans demonstrativ gaze naturale',
+      status: 'active',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    }
+  ];
+  snapshot.advanceAllocations = [
+    {
+      id: 'demo-ava-engie-90102',
+      advanceSourceId: 'demo-adv-engie-235',
+      targetInvoiceRecordId: 'demo-acc-biserici:235:90102',
+      portalAccountId: 'demo-acc-biserici',
+      consumptionId: '235',
+      targetInvoiceId: '90102',
+      targetInvoiceNumber: 'ENG261198431',
+      targetProviderName: 'ENGIE ROMANIA S.A. GAZE NATURALE',
+      targetIssueDate: '2026-12-12',
+      allocatedBani: '15000',
+      status: 'active',
+      note: 'Scădere parțială demonstrativă',
+      createdAt: nowIso,
+      reversedAt: null
+    }
+  ];
   snapshot.totalPayableBani = baniToString(
     snapshot.invoices
       .filter(
@@ -1550,7 +1707,11 @@ export function createInitialDemoBundle(): DemoStateBundle {
           !inv.activeTransferId &&
           !inv.isHidden
       )
-      .reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n)
+      .reduce((acc, inv) => {
+        const rem = stringToBani(inv.remainingBani);
+        const cov = inv.advanceCoveredBani ? stringToBani(inv.advanceCoveredBani) : 0n;
+        return acc + (rem > cov ? rem - cov : 0n);
+      }, 0n)
   );
 
   return {
@@ -1585,7 +1746,9 @@ export function buildDemoPreparedPreviews(
         inv.invoiceNumber,
         46 // demo limit showing clean prefix-shortening on long provider names
       );
-      const amtBani = stringToBani(inv.remainingBani);
+      const portalRemBani = stringToBani(inv.remainingBani);
+      const advCovBani = inv.advanceCoveredBani ? stringToBani(inv.advanceCoveredBani) : 0n;
+      const amtBani = portalRemBani > advCovBani ? portalRemBani - advCovBani : 0n;
       const exceedsWarning = amtBani > warningBani;
       const exceedsHard = amtBani > hardBlockBani;
 
@@ -1604,7 +1767,7 @@ export function buildDemoPreparedPreviews(
         biserica: inv.locationName,
         furnizor: inv.providerName,
         nrFactura: inv.invoiceNumber,
-        suma: formatRon(inv.remainingBani),
+        suma: formatRon(amtBani),
         dataPlata: 'la data confirmării plății',
         referinta: refInfo.reference
       };
@@ -1654,7 +1817,9 @@ export function buildDemoPreparedPreviews(
         locationName: inv.locationName,
         providerName: inv.providerName,
         issueDate: inv.issueDate,
-        amountBani: inv.remainingBani,
+        amountBani: baniToString(amtBani),
+        invoiceRemainingBani: inv.remainingBani,
+        advanceCoveredBani: baniToString(advCovBani),
         sourceIban: bundle.settings.defaultSourceIban,
         destinationIban: inv.destinationIban,
         beneficiaryName: MUNTENIA_CONFERENCE_BENEFICIARY,
@@ -1862,7 +2027,7 @@ export function buildDemoDiagnostics(): DiagnosticReport {
   const now = new Date().toISOString();
   return {
     generatedAt: now,
-    appVersion: '0.4.2',
+    appVersion: '0.5.0',
     platform: 'demo',
     arch: 'arm64',
     electronVersion: '37.10.3',

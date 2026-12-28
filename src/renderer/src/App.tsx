@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Info, Sparkles, X } from 'lucide-react';
+import { getInvoiceNetToPayBani } from '@shared/advance';
 import { toBucharestDateKey } from '@shared/date-ro';
 import { NON_LOCKING_STATUSES } from '@shared/fsm';
 import { MUNTENIA_CONFERENCE_BENEFICIARY, MUNTENIA_CONFERENCE_IBAN } from '@shared/iban';
@@ -7,6 +8,9 @@ import { baniToString, formatRon, stringToBani } from '@shared/money';
 import { normalizeRoPhone, toWaDigits } from '@shared/phone';
 import { DEFAULT_TEMPLATES, renderTemplate } from '@shared/templates';
 import type {
+  AdvanceAllocation,
+  AdvanceSource,
+  AdvanceSourceKind,
   AppSettings,
   BackupExportResult,
   BackupImportPreview,
@@ -45,6 +49,7 @@ import type {
   WhatsAppMode,
   WhatsAppSessionStatus
 } from '@shared/types';
+import { AlocaAvansModal, type AlocaAvansModalMode } from './components/AlocaAvansModal';
 import { BackupModal } from './components/BackupModal';
 import { BatchImportModal } from './components/BatchImportModal';
 import { CloseGuardModal } from './components/CloseGuardModal';
@@ -198,6 +203,8 @@ export const App: React.FC = () => {
   const [portalHistoryProgress, setPortalHistoryProgress] =
     useState<PortalHistoryImportProgressEvent | null>(null);
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [advanceModalMode, setAdvanceModalMode] = useState<AlocaAvansModalMode | null>(null);
+  const [autoOpenAddPortalToken, setAutoOpenAddPortalToken] = useState(0);
   const [solicitaSumaInvoice, setSolicitaSumaInvoice] = useState<InvoiceRecord | null>(null);
   const [cashierRequestLog, setCashierRequestLog] = useState<Record<string, string>>(() => {
     try {
@@ -227,6 +234,93 @@ export const App: React.FC = () => {
   const sourceAccounts = isDemoMode ? demoBundle.sourceAccounts : realSourceAccounts;
   const browserStatus = isDemoMode ? demoBundle.browserStatus : realBrowserStatus;
 
+  const activePortalAccountId = useMemo<string | null>(() => {
+    const accounts = snapshot.portalAccounts;
+    if (accounts.length === 0) return null;
+    const savedId = settings.activePortalAccountId;
+    if (savedId && accounts.some((a) => a.id === savedId)) {
+      return savedId;
+    }
+    return accounts.find((a) => a.kind === 'biserici')?.id ?? accounts[0]!.id;
+  }, [snapshot.portalAccounts, settings.activePortalAccountId]);
+
+  const scopedSnapshot = useMemo<DashboardSnapshot>(() => {
+    if (!activePortalAccountId || snapshot.portalAccounts.length < 2) {
+      return snapshot;
+    }
+    const invoices = snapshot.invoices.filter(
+      (i) => i.portalAccountId === activePortalAccountId
+    );
+    const locations = snapshot.locations.filter(
+      (l) => l.portalAccountId === activePortalAccountId
+    );
+    const attentionItems = snapshot.attentionItems.filter(
+      (a) => a.portalAccountId === activePortalAccountId
+    );
+    const advanceSources = (snapshot.advanceSources ?? []).filter(
+      (s) => s.portalAccountId === activePortalAccountId
+    );
+    const advanceAllocations = (snapshot.advanceAllocations ?? []).filter(
+      (a) => a.portalAccountId === activePortalAccountId
+    );
+    const totalPayableBani = baniToString(
+      invoices
+        .filter(
+          (i) =>
+            i.classification === 'PAYABLE' &&
+            !i.isPaid &&
+            !i.activeTransferId &&
+            !i.isHidden &&
+            !i.advanceOverAllocated &&
+            getInvoiceNetToPayBani(i) > 0n
+        )
+        .reduce((acc, i) => acc + getInvoiceNetToPayBani(i), 0n)
+    );
+    const totalDashboardBalanceBani = baniToString(
+      locations.reduce((acc, l) => acc + stringToBani(l.dashboardBalanceBani), 0n)
+    );
+    return {
+      ...snapshot,
+      locations,
+      invoices,
+      attentionItems,
+      advanceSources,
+      advanceAllocations,
+      totalPayableBani,
+      totalDashboardBalanceBani,
+      allBalancesReconciled: locations.every((l) => l.balanceReconciled)
+    };
+  }, [snapshot, activePortalAccountId]);
+
+  const attentionCountByAccountId = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    for (const item of snapshot.attentionItems) {
+      map[item.portalAccountId] = (map[item.portalAccountId] ?? 0) + 1;
+    }
+    return map;
+  }, [snapshot.attentionItems]);
+
+  const handleSelectPortalAccount = useCallback(
+    (accountId: string) => {
+      setSelectionClearToken((t) => t + 1);
+      if (isDemoMode) {
+        setDemoBundle((prev) => ({
+          ...prev,
+          settings: { ...prev.settings, activePortalAccountId: accountId }
+        }));
+        return;
+      }
+      setRealSettings((prev) => ({ ...prev, activePortalAccountId: accountId }));
+      if (hasBridge()) {
+        void window.api
+          .updateSettings({ activePortalAccountId: accountId })
+          .then((next) => setRealSettings(next))
+          .catch(() => undefined);
+      }
+    },
+    [isDemoMode]
+  );
+
   const importablePortalPaidCount = useMemo(() => {
     const activeKeys = new Set<string>();
     for (const tr of transfers) {
@@ -235,7 +329,7 @@ export const App: React.FC = () => {
       }
     }
     let count = 0;
-    for (const inv of snapshot.invoices) {
+    for (const inv of scopedSnapshot.invoices) {
       if (!inv.isPaid || inv.isHidden) continue;
       const paid = stringToBani(inv.paidAmountBani);
       const suma = stringToBani(inv.sumaBani);
@@ -245,7 +339,7 @@ export const App: React.FC = () => {
       }
     }
     return count;
-  }, [snapshot.invoices, transfers]);
+  }, [scopedSnapshot.invoices, transfers]);
 
   const realSnapshotRef = useRef<DashboardSnapshot>(realSnapshot);
   realSnapshotRef.current = realSnapshot;
@@ -589,7 +683,7 @@ export const App: React.FC = () => {
         showToast('Lista de facturi demonstrative a fost actualizată.');
         return;
       }
-      const nextSnap = await window.api.syncInvoices();
+      const nextSnap = await window.api.syncInvoices(activePortalAccountId ?? undefined);
       setRealSnapshot(nextSnap);
       showToast('Facturile au fost actualizate.');
     } catch (err) {
@@ -2763,16 +2857,297 @@ export const App: React.FC = () => {
   );
 
   const hiddenInvoicesCount = useMemo(
-    () => snapshot.invoices.filter((i) => Boolean(i.isHidden)).length,
-    [snapshot.invoices]
+    () => scopedSnapshot.invoices.filter((i) => Boolean(i.isHidden)).length,
+    [scopedSnapshot.invoices]
   );
 
   const payableCount = useMemo(
     () =>
-      snapshot.invoices.filter(
-        (i) => i.classification === 'PAYABLE' && !i.isPaid && !i.activeTransferId && !i.isHidden
+      scopedSnapshot.invoices.filter(
+        (i) =>
+          i.classification === 'PAYABLE' &&
+          !i.isPaid &&
+          !i.activeTransferId &&
+          !i.isHidden &&
+          !i.advanceOverAllocated &&
+          getInvoiceNetToPayBani(i) > 0n
       ).length,
-    [snapshot.invoices]
+    [scopedSnapshot.invoices]
+  );
+
+  const recomputeDemoInvoicesWithAdvances = useCallback(
+    (
+      invoices: InvoiceRecord[],
+      sources: AdvanceSource[],
+      allocations: AdvanceAllocation[]
+    ): { invoices: InvoiceRecord[]; totalPayableBani: string } => {
+      const coveredMap = new Map<string, bigint>();
+      for (const a of allocations) {
+        if (a.status !== 'active') continue;
+        coveredMap.set(
+          a.targetInvoiceRecordId,
+          (coveredMap.get(a.targetInvoiceRecordId) ?? 0n) + stringToBani(a.allocatedBani)
+        );
+      }
+      const nextInvoices = invoices.map((inv) => {
+        const covered = coveredMap.get(inv.id) ?? 0n;
+        const base = { ...inv };
+        delete base.advanceCoveredBani;
+        delete base.netToPayBani;
+        delete base.advanceOverAllocated;
+        delete base.advancePortalPaidConflict;
+        if (covered > 0n) {
+          const rem = stringToBani(inv.remainingBani);
+          base.advanceCoveredBani = baniToString(covered);
+          base.netToPayBani = baniToString(
+            inv.isPaid ? 0n : rem > covered ? rem - covered : 0n
+          );
+          if (!inv.isPaid && rem < covered) base.advanceOverAllocated = true;
+          if (inv.isPaid && !inv.activeTransferId) base.advancePortalPaidConflict = true;
+        }
+        return base;
+      });
+      const totalPayableBani = baniToString(
+        nextInvoices
+          .filter(
+            (i) =>
+              i.classification === 'PAYABLE' &&
+              !i.isPaid &&
+              !i.activeTransferId &&
+              !i.isHidden &&
+              !i.advanceOverAllocated &&
+              getInvoiceNetToPayBani(i) > 0n
+          )
+          .reduce((acc, i) => acc + getInvoiceNetToPayBani(i), 0n)
+      );
+      void sources;
+      return { invoices: nextInvoices, totalPayableBani };
+    },
+    []
+  );
+
+  const handleCreateAdvanceSource = useCallback(
+    async (input: {
+      portalAccountId: string;
+      consumptionId: string;
+      locationName?: string;
+      providerName?: string;
+      sourceKind: AdvanceSourceKind;
+      sourceInvoiceRecordId?: string;
+      sourceInvoiceNumber?: string;
+      initialAmountBani: string;
+      note?: string;
+    }): Promise<AdvanceSource> => {
+      if (!isDemoMode) {
+        const created = await window.api.createAdvanceSource(input);
+        await refreshRealState();
+        showToast('Sursa de avans a fost salvată.');
+        return created;
+      }
+      const now = new Date().toISOString();
+      const loc = demoBundle.snapshot.locations.find(
+        (l) =>
+          l.portalAccountId === input.portalAccountId && l.consumptionId === input.consumptionId
+      );
+      const created: AdvanceSource = {
+        id: `demo_adv_${Date.now()}`,
+        portalAccountId: input.portalAccountId,
+        consumptionId: input.consumptionId,
+        locationName: input.locationName || loc?.name || input.consumptionId,
+        providerName: input.providerName ?? '',
+        sourceKind: input.sourceKind,
+        sourceInvoiceRecordId: input.sourceInvoiceRecordId ?? null,
+        sourceInvoiceNumber: input.sourceInvoiceNumber ?? '',
+        sourceTransferId: null,
+        initialAmountBani: input.initialAmountBani,
+        consumedBani: '0',
+        remainingBani: input.initialAmountBani,
+        note: input.note ?? '',
+        status: 'active',
+        createdAt: now,
+        updatedAt: now
+      };
+      setDemoBundle((prev) => ({
+        ...prev,
+        snapshot: {
+          ...prev.snapshot,
+          advanceSources: [created, ...(prev.snapshot.advanceSources ?? [])]
+        }
+      }));
+      showToast('Sursă de avans adăugată (mod demonstrativ).');
+      return created;
+    },
+    [isDemoMode, demoBundle.snapshot.locations, refreshRealState, showToast]
+  );
+
+  const handleArchiveAdvanceSource = useCallback(
+    async (advanceSourceId: string): Promise<AdvanceSource> => {
+      if (!isDemoMode) {
+        const archived = await window.api.archiveAdvanceSource(advanceSourceId);
+        await refreshRealState();
+        showToast('Sursa de avans a fost arhivată.', 'info');
+        return archived;
+      }
+      let updated!: AdvanceSource;
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) => {
+          if (s.id !== advanceSourceId) return s;
+          updated = { ...s, status: 'archived', updatedAt: new Date().toISOString() };
+          return updated;
+        });
+        return {
+          ...prev,
+          snapshot: { ...prev.snapshot, advanceSources: nextSources }
+        };
+      });
+      showToast('Sursă de avans arhivată (mod demonstrativ).', 'info');
+      return updated;
+    },
+    [isDemoMode, refreshRealState, showToast]
+  );
+
+  const handleAllocateAdvance = useCallback(
+    async (input: {
+      advanceSourceId: string;
+      targetInvoiceRecordId: string;
+      allocatedBani: string;
+      note?: string;
+    }): Promise<{ source: AdvanceSource; allocation: AdvanceAllocation }> => {
+      if (!isDemoMode) {
+        const res = await window.api.allocateAdvance(input);
+        await refreshRealState();
+        showToast('Suma a fost scăzută din avans.');
+        return res;
+      }
+      const target = demoBundle.snapshot.invoices.find((i) => i.id === input.targetInvoiceRecordId);
+      const src = (demoBundle.snapshot.advanceSources ?? []).find(
+        (s) => s.id === input.advanceSourceId
+      );
+      if (!target || !src) throw new Error('Factura sau sursa de avans nu există.');
+      const allocBani = stringToBani(input.allocatedBani);
+      const now = new Date().toISOString();
+      const allocation: AdvanceAllocation = {
+        id: `demo_ava_${Date.now()}`,
+        advanceSourceId: src.id,
+        targetInvoiceRecordId: target.id,
+        portalAccountId: target.portalAccountId,
+        consumptionId: target.consumptionId,
+        targetInvoiceId: target.invoiceId,
+        targetInvoiceNumber: target.invoiceNumber,
+        targetProviderName: target.providerName,
+        targetIssueDate: target.issueDate,
+        allocatedBani: input.allocatedBani,
+        status: 'active',
+        note: input.note ?? '',
+        createdAt: now,
+        reversedAt: null
+      };
+      const updatedSource: AdvanceSource = {
+        ...src,
+        consumedBani: baniToString(stringToBani(src.consumedBani) + allocBani),
+        remainingBani: baniToString(stringToBani(src.remainingBani) - allocBani),
+        updatedAt: now
+      };
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) =>
+          s.id === src.id ? updatedSource : s
+        );
+        const nextAllocs = [allocation, ...(prev.snapshot.advanceAllocations ?? [])];
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          nextAllocs
+        );
+        return {
+          ...prev,
+          snapshot: {
+            ...prev.snapshot,
+            advanceSources: nextSources,
+            advanceAllocations: nextAllocs,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
+        };
+      });
+      showToast('Alocare aplicată (mod demonstrativ).');
+      return { source: updatedSource, allocation };
+    },
+    [
+      isDemoMode,
+      demoBundle.snapshot.invoices,
+      demoBundle.snapshot.advanceSources,
+      recomputeDemoInvoicesWithAdvances,
+      refreshRealState,
+      showToast
+    ]
+  );
+
+  const handleReverseAdvanceAllocation = useCallback(
+    async (input: {
+      allocationId: string;
+      note?: string;
+    }): Promise<{ source: AdvanceSource; allocation: AdvanceAllocation }> => {
+      if (!isDemoMode) {
+        const res = await window.api.reverseAdvanceAllocation(input);
+        await refreshRealState();
+        showToast('Alocarea din avans a fost anulată.', 'info');
+        return res;
+      }
+      const existingAlloc = (demoBundle.snapshot.advanceAllocations ?? []).find(
+        (a) => a.id === input.allocationId
+      );
+      if (!existingAlloc) throw new Error('Alocarea nu a fost găsită.');
+      const src = (demoBundle.snapshot.advanceSources ?? []).find(
+        (s) => s.id === existingAlloc.advanceSourceId
+      );
+      if (!src) throw new Error('Sursa de avans nu a fost găsită.');
+      const now = new Date().toISOString();
+      const updatedAlloc: AdvanceAllocation = {
+        ...existingAlloc,
+        status: 'reversed',
+        reversedAt: now
+      };
+      const amt = stringToBani(existingAlloc.allocatedBani);
+      const updatedSource: AdvanceSource = {
+        ...src,
+        consumedBani: baniToString(stringToBani(src.consumedBani) - amt),
+        remainingBani: baniToString(stringToBani(src.remainingBani) + amt),
+        updatedAt: now
+      };
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) =>
+          s.id === src.id ? updatedSource : s
+        );
+        const nextAllocs = (prev.snapshot.advanceAllocations ?? []).map((a) =>
+          a.id === existingAlloc.id ? updatedAlloc : a
+        );
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          nextAllocs
+        );
+        return {
+          ...prev,
+          snapshot: {
+            ...prev.snapshot,
+            advanceSources: nextSources,
+            advanceAllocations: nextAllocs,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
+        };
+      });
+      showToast('Alocare anulată (mod demonstrativ).', 'info');
+      return { source: updatedSource, allocation: updatedAlloc };
+    },
+    [
+      isDemoMode,
+      demoBundle.snapshot.advanceAllocations,
+      demoBundle.snapshot.advanceSources,
+      recomputeDemoInvoicesWithAdvances,
+      refreshRealState,
+      showToast
+    ]
   );
 
   const showOnboarding =
@@ -2786,8 +3161,16 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         payableCount={payableCount}
-        attentionCount={snapshot.attentionItems.length}
+        attentionCount={scopedSnapshot.attentionItems.length}
         placeholderAccountsCount={snapshot.placeholderAccountsCount ?? 0}
+        portalAccounts={snapshot.portalAccounts}
+        activePortalAccountId={activePortalAccountId}
+        onSelectPortalAccount={handleSelectPortalAccount}
+        onAddPortalAccount={() => {
+          setActiveTab('setari');
+          setAutoOpenAddPortalToken((t) => t + 1);
+        }}
+        attentionCountByAccountId={attentionCountByAccountId}
         activeBatch={activeBatch}
         onOpenActiveBatch={() => {
           if (activeBatch) {
@@ -2827,7 +3210,7 @@ export const App: React.FC = () => {
         {/* Active Screen */}
         {activeTab === 'facturi' ? (
           <FacturiScreen
-            snapshot={snapshot}
+            snapshot={scopedSnapshot}
             transfers={transfers}
             syncing={syncing}
             syncProgress={syncProgress}
@@ -2840,6 +3223,13 @@ export const App: React.FC = () => {
               void handlePortalAlreadyPaidCashierOnly(inv)
             }
             onRequestCashierAmount={(inv) => setSolicitaSumaInvoice(inv)}
+            onOpenAdvanceAllocate={(inv) => setAdvanceModalMode({ kind: 'allocate', invoice: inv })}
+            onOpenAdvanceCreateSource={(inv) =>
+              setAdvanceModalMode({ kind: 'create_source', invoice: inv })
+            }
+            onOpenAdvanceManageLocation={(locInfo) =>
+              setAdvanceModalMode({ kind: 'manage_location', ...locInfo })
+            }
             onSetInvoiceHidden={handleSetInvoiceHidden}
             onSetInvoicesHiddenBulk={handleSetInvoicesHiddenBulk}
             onLoadInvoiceLines={handleLoadInvoiceLines}
@@ -2865,6 +3255,7 @@ export const App: React.FC = () => {
             transfers={transfers}
             locations={snapshot.locations}
             portalAccounts={snapshot.portalAccounts}
+            activePortalAccountId={activePortalAccountId}
             busyTransferId={busyTransferId}
             onOpenPdf={async (p) => {
               if (isDemoMode) {
@@ -2924,6 +3315,8 @@ export const App: React.FC = () => {
             browserStatus={browserStatus}
             whatsappStatus={whatsappStatus}
             needsKeychainReauth={snapshot.needsKeychainReauth}
+            activePortalAccountId={activePortalAccountId}
+            autoOpenAddPortalToken={autoOpenAddPortalToken}
             theme={theme}
             isDemoMode={isDemoMode}
             onChangeTheme={setTheme}
@@ -2978,10 +3371,11 @@ export const App: React.FC = () => {
       {/* First-Run Onboarding Sheet */}
       {showOnboarding ? (
         <OnboardingSheet
+          portalAccounts={realSnapshot.portalAccounts}
           locations={realSnapshot.locations}
           settings={realSettings}
           syncProgress={syncProgress}
-          onSavePortalAndSync={async ({ label, email, password }) => {
+          onSavePortalAndSync={async ({ label, email, password, kind }) => {
             setSyncProgress({
               portalAccountId: 'onboarding',
               stage: 'auth',
@@ -2991,13 +3385,22 @@ export const App: React.FC = () => {
               const existingAcc = realSnapshot.portalAccounts.find(
                 (a) => a.email.toLowerCase() === email.toLowerCase()
               );
+              const existingChurch = realSnapshot.portalAccounts.find(
+                (a) => a.kind === 'biserici'
+              );
               const saved = await window.api.savePortalAccount({
                 id: existingAcc?.id,
                 label,
                 email,
                 password,
-                kind: 'biserici'
+                kind
               });
+              if (!(existingChurch && kind === 'personal')) {
+                const nextCfg = await window.api.updateSettings({
+                  activePortalAccountId: saved.id
+                });
+                setRealSettings(nextCfg);
+              }
               const nextSnap = await window.api.syncInvoices(saved.id);
               setRealSnapshot(nextSnap);
             } finally {
@@ -3210,7 +3613,10 @@ export const App: React.FC = () => {
           progress={portalHistoryProgress}
           onPreview={async (scope: PortalHistoryScope): Promise<PortalHistoryImportPreview> => {
             if (!isDemoMode) {
-              return window.api.previewPortalHistoryImport({ scope });
+              return window.api.previewPortalHistoryImport({
+                scope,
+                portalAccountId: activePortalAccountId
+              });
             }
             const now = new Date();
             const cutoffDate = new Date(now.getFullYear(), now.getMonth() - 11, 1);
@@ -3233,6 +3639,13 @@ export const App: React.FC = () => {
             let newestIssueDate: string | null = null;
 
             for (const inv of demoBundle.snapshot.invoices) {
+              if (
+                activePortalAccountId &&
+                demoBundle.snapshot.portalAccounts.length >= 2 &&
+                inv.portalAccountId !== activePortalAccountId
+              ) {
+                continue;
+              }
               if (!inv.isPaid || inv.isHidden) continue;
               const paid = stringToBani(inv.paidAmountBani);
               const suma = stringToBani(inv.sumaBani);
@@ -3292,7 +3705,10 @@ export const App: React.FC = () => {
           }}
           onCommit={async (input): Promise<PortalHistoryImportResult> => {
             if (!isDemoMode) {
-              const res = await window.api.commitPortalHistoryImport(input);
+              const res = await window.api.commitPortalHistoryImport({
+                ...input,
+                portalAccountId: activePortalAccountId
+              });
               await refreshRealState();
               showToast(
                 res.downloadedLocalPdfCount > 0
@@ -3318,6 +3734,13 @@ export const App: React.FC = () => {
             }
             const added: PaymentTransfer[] = [];
             for (const inv of demoBundle.snapshot.invoices) {
+              if (
+                activePortalAccountId &&
+                demoBundle.snapshot.portalAccounts.length >= 2 &&
+                inv.portalAccountId !== activePortalAccountId
+              ) {
+                continue;
+              }
               if (!inv.isPaid || inv.isHidden) continue;
               const paid = stringToBani(inv.paidAmountBani);
               const suma = stringToBani(inv.sumaBani);
@@ -3417,6 +3840,8 @@ export const App: React.FC = () => {
       {reportModalOpen ? (
         <RaportModal
           locations={snapshot.locations}
+          portalAccounts={snapshot.portalAccounts}
+          activePortalAccountId={activePortalAccountId}
           availableYears={availableReportYears}
           onGenerateReport={handleGenerateCommunityReport}
           onExportCsv={handleExportCommunityReportCsv}
@@ -3453,6 +3878,22 @@ export const App: React.FC = () => {
             setActiveTab('setari');
           }}
           onClose={() => setSolicitaSumaInvoice(null)}
+        />
+      ) : null}
+
+      {/* Invoice-level Advance Allocation / Management Modal */}
+      {advanceModalMode ? (
+        <AlocaAvansModal
+          mode={advanceModalMode}
+          invoices={scopedSnapshot.invoices}
+          locations={scopedSnapshot.locations}
+          advanceSources={scopedSnapshot.advanceSources ?? []}
+          advanceAllocations={scopedSnapshot.advanceAllocations ?? []}
+          onCreateSource={handleCreateAdvanceSource}
+          onArchiveSource={handleArchiveAdvanceSource}
+          onAllocate={handleAllocateAdvance}
+          onReverseAllocation={handleReverseAdvanceAllocation}
+          onClose={() => setAdvanceModalMode(null)}
         />
       ) : null}
 

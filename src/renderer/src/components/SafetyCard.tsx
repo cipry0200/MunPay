@@ -464,6 +464,25 @@ export const SafetyCard: React.FC<SafetyCardProps> = ({
               {/* Bank details (expanded only) */}
               {isOpen ? (
                 <div className="card-padded col" style={{ gap: 12 }}>
+                  {item.advanceCoveredBani && stringToBani(item.advanceCoveredBani) > 0n ? (
+                    <div className="advance-safety-strip">
+                      <span className="pill pill-blue">Parțial din avans</span>
+                      <span className="num" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        Total factură:{' '}
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          {formatRon(item.invoiceRemainingBani ?? item.amountBani)}
+                        </strong>{' '}
+                        · Din avans:{' '}
+                        <strong style={{ color: 'var(--accent)' }}>
+                          −{formatRon(item.advanceCoveredBani)}
+                        </strong>{' '}
+                        · De transferat:{' '}
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          {formatRon(item.amountBani)}
+                        </strong>
+                      </span>
+                    </div>
+                  ) : null}
                   <div className="kv-grid">
                     <div>
                       <div className="kv-label">Beneficiar</div>

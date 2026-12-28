@@ -71,11 +71,13 @@ import type {
   PortalHttpResponse,
   RawPortalInvoiceRow
 } from './muntenia-portal-parsers';
-import type {
-  BrowserSessionSupervisor,
-  CleanStockBrowserHandle,
-  CleanStockBrowserOptions
+import {
+  type BrowserSessionSupervisor,
+  type CleanStockBrowserHandle,
+  type CleanStockBrowserOptions,
+  resolvePortalProfileName
 } from '../../browser/session-supervisor';
+import type { BrowserProfileName } from '../../interfaces';
 import type {
   IBrowserSessionSupervisor,
   IPortalAdapter,
@@ -615,7 +617,7 @@ export interface MunteniaEUtilitatiAdapterOptions {
   cookieStore?: PortalCookieStore;
   fetchImpl?: typeof fetch;
   cleanBrowserLauncher?: (
-    profile: 'muntenia-portal',
+    profile: BrowserProfileName,
     options?: CleanStockBrowserOptions
   ) => Promise<CleanStockBrowserHandle>;
   prompt2fa?: (account: PortalAccount) => Promise<string | null>;
@@ -641,7 +643,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
   private readonly cookieStore?: PortalCookieStore;
   private readonly fetchImpl: typeof fetch;
   private readonly cleanBrowserLauncher?: (
-    profile: 'muntenia-portal',
+    profile: BrowserProfileName,
     options?: CleanStockBrowserOptions
   ) => Promise<CleanStockBrowserHandle>;
   private readonly prompt2fa?: (account: PortalAccount) => Promise<string | null>;
@@ -838,9 +840,10 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     invoiceNumber: string
   ): Promise<InvoiceLineItem[]> {
     if (this.legacyCreateHttpClient) {
-      const session = await this.supervisor.launchProfile('muntenia-portal', {
-        customBrowserPath: this.customBrowserPath
-      });
+      const session = await this.supervisor.launchProfile(
+        resolvePortalProfileName(portalAccount.id),
+        { customBrowserPath: this.customBrowserPath }
+      );
       const http = this.legacyCreateHttpClient(session);
       await this.ensureAuthenticated(session, portalAccount, password);
       const locPage = await this.withSingleReauthRetry(session, portalAccount, password, undefined, () =>
@@ -910,9 +913,10 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     const portalSelectors = this.manifestService.getManifest().portal;
 
     if (this.legacyCreateHttpClient) {
-      const session = await this.supervisor.launchProfile('muntenia-portal', {
-        customBrowserPath: this.customBrowserPath
-      });
+      const session = await this.supervisor.launchProfile(
+        resolvePortalProfileName(input.portalAccount.id),
+        { customBrowserPath: this.customBrowserPath }
+      );
       const http = this.legacyCreateHttpClient(session);
       await this.ensureAuthenticated(session, input.portalAccount, input.password, input.onProgress);
       return this.executeUploadOnPage(session.page, input, uploadMonth, portalSelectors, async (cId, invId) =>
@@ -1084,9 +1088,10 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
   }> {
     const month = issueDate ? deriveUploadMonth(issueDate) : '';
     if (this.legacyCreateHttpClient) {
-      const session = await this.supervisor.launchProfile('muntenia-portal', {
-        customBrowserPath: this.customBrowserPath
-      });
+      const session = await this.supervisor.launchProfile(
+        resolvePortalProfileName(portalAccount.id),
+        { customBrowserPath: this.customBrowserPath }
+      );
       const http = this.legacyCreateHttpClient(session);
       await this.ensureAuthenticated(session, portalAccount, password);
       return this.verifyWithHttp(http, session, portalAccount, password, consumptionId, invoiceId, month);
@@ -1292,10 +1297,12 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
 
   private async launchCleanBrowser(
     initialUrl: string,
+    portalAccountId?: string | null,
     options?: { headless?: boolean }
   ): Promise<CleanStockBrowserHandle> {
+    const profile = resolvePortalProfileName(portalAccountId);
     if (this.cleanBrowserLauncher) {
-      return this.cleanBrowserLauncher('muntenia-portal', {
+      return this.cleanBrowserLauncher(profile, {
         initialUrl,
         customBrowserPath: this.customBrowserPath,
         headless: options?.headless
@@ -1303,7 +1310,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     }
     const sup = this.supervisor as Partial<BrowserSessionSupervisor>;
     if (typeof sup.launchCleanStockBrowser === 'function') {
-      return sup.launchCleanStockBrowser('muntenia-portal', {
+      return sup.launchCleanStockBrowser(profile, {
         initialUrl,
         customBrowserPath: this.customBrowserPath,
         headless: options?.headless
@@ -1328,7 +1335,11 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
       messageRo: 'Deschid Chrome curat pentru autentificare în portalul Muntenia...'
     });
 
-    const handle = await this.launchCleanBrowser(`${this.baseUrl}/panel/dashboard`, { headless: false });
+    const handle = await this.launchCleanBrowser(
+      `${this.baseUrl}/panel/dashboard`,
+      portalAccount.id,
+      { headless: false }
+    );
     try {
       let cdp = await handle.connectCdp();
       try {
@@ -2292,7 +2303,8 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     password: string,
     onProgress?: (event: SyncProgressEvent) => void
   ): Promise<RawPortalSyncResult> {
-    const session = await this.supervisor.launchProfile('muntenia-portal', {
+    const profile = resolvePortalProfileName(portalAccount.id);
+    const session = await this.supervisor.launchProfile(profile, {
       customBrowserPath: this.customBrowserPath
     });
     const http = (this.legacyCreateHttpClient ?? createPlaywrightHttpClient)(session);
@@ -2417,7 +2429,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
         invoices: allInvoices
       };
     } finally {
-      await this.supervisor.closeProfile('muntenia-portal').catch(() => undefined);
+      await this.supervisor.closeProfile(profile).catch(() => undefined);
     }
   }
 

@@ -16,6 +16,7 @@
  * - Exports UTF-8 BOM CSV with strict formula-injection neutralization on text cells.
  */
 
+import { getInvoiceAdvanceCoveredBani } from '../../shared/advance';
 import { POST_COMMIT_STATUSES, STATUS_PROTECTION_RANK } from '../../shared/fsm';
 import { baniToDecimalDot, baniToString, stringToBani } from '../../shared/money';
 import type {
@@ -300,30 +301,88 @@ export class ReportsService implements IReportsService {
       );
 
       const pairInfo = offsettingPairs.get(inv.id);
+      const advanceCovered = getInvoiceAdvanceCoveredBani(inv);
       let isOffsettingPair = false;
       let isPartialPaid = false;
       let paidToConferenceBani = 0n;
+      let coveredByAdvanceBani = 0n;
       let unpaidBani = 0n;
       let statusLabelRo: string;
 
       if (pairInfo) {
         isOffsettingPair = true;
         paidToConferenceBani = 0n;
+        coveredByAdvanceBani = 0n;
         unpaidBani = 0n;
         statusLabelRo =
           pairInfo.counterpartMonth !== invoiceMonth ? 'Compensată (altă lună)' : 'Compensată';
       } else if (suma < 0n || inv.classification === 'CREDIT_OR_ZERO') {
         paidToConferenceBani = 0n;
+        coveredByAdvanceBani = 0n;
         unpaidBani = 0n;
         statusLabelRo = 'Credit / stornare';
       } else if (suma === 0n) {
         paidToConferenceBani = 0n;
+        coveredByAdvanceBani = 0n;
         unpaidBani = 0n;
         statusLabelRo = 'Credit / stornare';
-      } else if (confirmedTransfer !== null || inv.isPaid) {
-        paidToConferenceBani = suma;
-        unpaidBani = 0n;
-        statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
+      } else if (confirmedTransfer !== null) {
+        if (advanceCovered > 0n) {
+          const transferAmt = stringToBani(confirmedTransfer.amountBani);
+          paidToConferenceBani = transferAmt < 0n ? 0n : transferAmt > suma ? suma : transferAmt;
+          const headroom = suma > paidToConferenceBani ? suma - paidToConferenceBani : 0n;
+          coveredByAdvanceBani = advanceCovered < headroom ? advanceCovered : headroom;
+          unpaidBani =
+            suma > paidToConferenceBani + coveredByAdvanceBani
+              ? suma - paidToConferenceBani - coveredByAdvanceBani
+              : 0n;
+          isPartialPaid = unpaidBani > 0n;
+          statusLabelRo =
+            unpaidBani === 0n
+              ? isPersonal
+                ? 'Personal — achitat (cu avans)'
+                : 'Achitat (cu avans)'
+              : isPersonal
+                ? 'Personal — achitat parțial'
+                : 'Achitat parțial';
+        } else {
+          paidToConferenceBani = suma;
+          coveredByAdvanceBani = 0n;
+          unpaidBani = 0n;
+          statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
+        }
+      } else if (inv.isPaid) {
+        if (advanceCovered > 0n) {
+          coveredByAdvanceBani = advanceCovered < suma ? advanceCovered : suma;
+          paidToConferenceBani = suma > coveredByAdvanceBani ? suma - coveredByAdvanceBani : 0n;
+          unpaidBani = 0n;
+          statusLabelRo = isPersonal
+            ? 'Personal — achitat (verifică avans)'
+            : 'Achitat (verifică avans)';
+        } else {
+          paidToConferenceBani = suma;
+          coveredByAdvanceBani = 0n;
+          unpaidBani = 0n;
+          statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
+        }
+      } else if (advanceCovered > 0n) {
+        const clampedPaid = portalPaid < 0n ? 0n : portalPaid > suma ? suma : portalPaid;
+        paidToConferenceBani = clampedPaid;
+        const headroom = suma > clampedPaid ? suma - clampedPaid : 0n;
+        coveredByAdvanceBani = advanceCovered < headroom ? advanceCovered : headroom;
+        unpaidBani =
+          suma > clampedPaid + coveredByAdvanceBani
+            ? suma - clampedPaid - coveredByAdvanceBani
+            : 0n;
+        isPartialPaid = unpaidBani > 0n;
+        statusLabelRo =
+          unpaidBani === 0n
+            ? isPersonal
+              ? 'Personal — acoperită din avans'
+              : 'Acoperită din avans'
+            : isPersonal
+              ? 'Personal — parțial din avans'
+              : 'Parțial din avans';
       } else if (inv.classification === 'PARTIAL_PAID' || portalPaid > 0n) {
         isPartialPaid = true;
         const clampedPaid = portalPaid < 0n ? 0n : portalPaid > suma ? suma : portalPaid;
@@ -332,10 +391,12 @@ export class ReportsService implements IReportsService {
             ? portalRemaining
             : suma - clampedPaid;
         paidToConferenceBani = clampedPaid;
+        coveredByAdvanceBani = 0n;
         unpaidBani = clampedRemaining;
         statusLabelRo = isPersonal ? 'Personal — achitat parțial' : 'Achitat parțial';
       } else {
         paidToConferenceBani = 0n;
+        coveredByAdvanceBani = 0n;
         unpaidBani = suma;
         if (isPersonal) {
           statusLabelRo = 'Personal — de plată';
@@ -364,6 +425,7 @@ export class ReportsService implements IReportsService {
         paidAt,
         invoiceAmountBani: inv.sumaBani,
         paidToConferenceBani: baniToString(paidToConferenceBani),
+        coveredByAdvanceBani: baniToString(coveredByAdvanceBani),
         unpaidBani: baniToString(unpaidBani),
         isPersonalLocation: isPersonal,
         isOffsettingPair,
@@ -403,21 +465,25 @@ export class ReportsService implements IReportsService {
         invoiceCount: number;
         invoiced: bigint;
         paidToConference: bigint;
+        coveredByAdvance: bigint;
         unpaid: bigint;
       }
     >();
 
     let totalInvoiced = 0n;
     let totalPaidToConference = 0n;
+    let totalCoveredByAdvance = 0n;
     let totalUnpaid = 0n;
 
     for (const row of rows) {
       const invAmt = stringToBani(row.invoiceAmountBani);
       const paidAmt = stringToBani(row.paidToConferenceBani);
+      const advanceAmt = stringToBani(row.coveredByAdvanceBani ?? '0');
       const unpaidAmt = stringToBani(row.unpaidBani);
 
       totalInvoiced += invAmt;
       totalPaidToConference += paidAmt;
+      totalCoveredByAdvance += advanceAmt;
       totalUnpaid += unpaidAmt;
 
       const key = `${row.period}::${row.portalAccountId}::${row.consumptionId}`;
@@ -431,6 +497,7 @@ export class ReportsService implements IReportsService {
           invoiceCount: 0,
           invoiced: 0n,
           paidToConference: 0n,
+          coveredByAdvance: 0n,
           unpaid: 0n
         };
         groupAccum.set(key, group);
@@ -439,6 +506,7 @@ export class ReportsService implements IReportsService {
       group.invoiceCount += 1;
       group.invoiced += invAmt;
       group.paidToConference += paidAmt;
+      group.coveredByAdvance += advanceAmt;
       group.unpaid += unpaidAmt;
     }
 
@@ -465,6 +533,7 @@ export class ReportsService implements IReportsService {
         invoiceCount: g.invoiceCount,
         invoicedBani: baniToString(g.invoiced),
         paidToConferenceBani: baniToString(g.paidToConference),
+        coveredByAdvanceBani: baniToString(g.coveredByAdvance),
         unpaidBani: baniToString(g.unpaid)
       }));
 
@@ -480,6 +549,7 @@ export class ReportsService implements IReportsService {
         invoiceCount: rows.length,
         invoicedBani: baniToString(totalInvoiced),
         paidToConferenceBani: baniToString(totalPaidToConference),
+        coveredByAdvanceBani: baniToString(totalCoveredByAdvance),
         unpaidBani: baniToString(totalUnpaid)
       }
     };
@@ -498,6 +568,7 @@ export class ReportsService implements IReportsService {
       'Data Platii',
       'Suma Factura (RON)',
       'Platit Conferintei (RON)',
+      'Acoperit din avans (RON)',
       'Neachitat (RON)',
       'Personal',
       'Status'
@@ -518,6 +589,7 @@ export class ReportsService implements IReportsService {
         formatTextCell(row.paidAt ?? ''),
         baniToDecimalDot(stringToBani(row.invoiceAmountBani)),
         baniToDecimalDot(stringToBani(row.paidToConferenceBani)),
+        baniToDecimalDot(stringToBani(row.coveredByAdvanceBani ?? '0')),
         baniToDecimalDot(stringToBani(row.unpaidBani)),
         formatTextCell(row.isPersonalLocation ? 'Da' : 'Nu'),
         formatTextCell(row.statusLabelRo)

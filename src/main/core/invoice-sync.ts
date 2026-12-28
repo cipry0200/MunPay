@@ -358,11 +358,10 @@ export function classifyAndReconcileInvoices(
           : 'Factură de credit / storno (sumă negativă).';
     } else if (rule === 'SKIP_EXTERNAL_FUND') {
       classification = 'BLOCKED_RULE';
-      blockingReason = 'Locație marcată „Fond extern” — exclusă de la plata automată prin BCR George.';
+      blockingReason = 'Locație marcată „Plătit din alt fond” — exclusă de la plata prin BCR George.';
     } else if (rule === 'TRACK_ADVANCE') {
-      classification = 'BLOCKED_RULE';
-      blockingReason =
-        'Locație marcată „Urmărire avans” — plătiți diferența manual și atașați dovada.';
+      classification = 'PAYABLE';
+      blockingReason = null;
     } else if (isDummyConferenceRef(r.referintaConferinta)) {
       // Anomaly #6a: dummy/empty conference reference
       classification = 'BLOCKED_DUMMY_REF';

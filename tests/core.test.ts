@@ -21,6 +21,7 @@ import {
   SecretVault,
   type SafeStorageBackend
 } from '../src/main/storage';
+import { LATEST_SCHEMA_VERSION } from '../src/main/storage/ledger-schema';
 import {
   classifyAndReconcileInvoices,
   DiagnosticRedactor,
@@ -1248,7 +1249,7 @@ describe('PaymentOrchestrator safety walls & batch runner', () => {
       'acct1:1:13',
       'acct1:3:30'
     ]);
-    expect(pFund!.hardBlocks.some((b) => b.includes('Fond extern'))).toBe(true);
+    expect(pFund!.hardBlocks.some((b) => b.includes('Plătit din alt fond'))).toBe(true);
     expect(pCeiling!.exceedsHardBlockCeiling).toBe(true);
     expect(pCeiling!.hardBlocks.some((b) => b.includes('plafonul maxim'))).toBe(true);
     expect(pBadIban!.hardBlocks.some((b) => b.includes('IBAN'))).toBe(true);
@@ -2976,7 +2977,7 @@ describe('Astra v0.1.1 safety, recovery, integrity & migration regressions', () 
     const v4Tables = (check.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((t) => t.name);
     check.close();
 
-    expect(versionRow.user_version).toBe(9);
+    expect(versionRow.user_version).toBe(LATEST_SCHEMA_VERSION);
     expect(v4Cols.some((c) => c.name === 'proof_verification_method')).toBe(true);
     expect(v4Cols.some((c) => c.name === 'bank_confirmed_at')).toBe(true);
     expect(v4Cols.some((c) => c.name === 'bank_verified_at')).toBe(true);

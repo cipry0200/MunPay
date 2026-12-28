@@ -44,6 +44,12 @@ export type DeliveryMode =
 
 export type WhatsAppMessageKind = 'proof' | 'reimbursement';
 
+export interface BackupPortalAccountMeta {
+  id: string;
+  label: string;
+  kind: PortalAccountKind;
+}
+
 export interface PortalAccount {
   id: string;
   label: string;
@@ -109,7 +115,56 @@ export interface InvoiceRecord {
   isHidden?: boolean;
   hiddenReason?: string | null;
   hiddenAt?: string | null;
+  advanceCoveredBani?: string;
+  netToPayBani?: string;
+  advanceOverAllocated?: boolean;
+  advancePortalPaidConflict?: boolean;
   updatedAt: string;
+}
+
+export type AdvanceSourceKind = 'invoice_paid' | 'manual_credit';
+export type AdvanceSourceStatus = 'active' | 'archived';
+export type AdvanceAllocationStatus = 'active' | 'reversed';
+
+export interface AdvanceSource {
+  id: string;
+  portalAccountId: string;
+  consumptionId: string;
+  locationName: string;
+  providerName: string;
+  sourceKind: AdvanceSourceKind;
+  sourceInvoiceRecordId: string | null;
+  sourceInvoiceNumber: string;
+  sourceTransferId: string | null;
+  initialAmountBani: string;
+  consumedBani: string;
+  remainingBani: string;
+  note: string;
+  status: AdvanceSourceStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdvanceAllocation {
+  id: string;
+  advanceSourceId: string;
+  targetInvoiceRecordId: string;
+  portalAccountId: string;
+  consumptionId: string;
+  targetInvoiceId: string;
+  targetInvoiceNumber: string;
+  targetProviderName: string;
+  targetIssueDate: string;
+  allocatedBani: string;
+  status: AdvanceAllocationStatus;
+  note: string;
+  createdAt: string;
+  reversedAt: string | null;
+}
+
+export interface AdvanceOverview {
+  sources: AdvanceSource[];
+  allocations: AdvanceAllocation[];
 }
 
 export interface HiddenInvoiceRecord {
@@ -230,6 +285,8 @@ export interface DashboardSnapshot {
   postRestoreSyncRequired?: boolean;
   postRestoreSyncReasonRo?: string | null;
   placeholderAccountsCount?: number;
+  advanceSources?: AdvanceSource[];
+  advanceAllocations?: AdvanceAllocation[];
 }
 
 export interface AppSettings {
@@ -257,6 +314,8 @@ export interface AppSettings {
   postRestoreSyncReasonRo?: string | null;
   lastRestoredBackupAt?: string | null;
   localProofRetentionDays: number; // default 30; 0 = keep permanently; allowed: 0 | 7 | 30 | 90
+  activePortalAccountId?: string | null;
+  sourceIbanByAccountId?: Record<string, { iban: string; label: string }>;
 }
 
 export interface UpdateSettingsInput {
@@ -281,6 +340,8 @@ export interface UpdateSettingsInput {
   postRestoreSyncReasonRo?: string | null;
   lastRestoredBackupAt?: string | null;
   localProofRetentionDays?: number;
+  activePortalAccountId?: string | null;
+  sourceIbanByAccountId?: Record<string, { iban: string; label: string }>;
 }
 
 export interface LocalProofStorageStats {
@@ -362,6 +423,8 @@ export interface PreparedPaymentPreview {
   providerName: string;
   issueDate: string;
   amountBani: string;
+  invoiceRemainingBani?: string;
+  advanceCoveredBani?: string;
   sourceIban: string;
   destinationIban: string;
   beneficiaryName: string;
@@ -762,6 +825,7 @@ export interface CommunityReportRow {
   paidAt: string | null;
   invoiceAmountBani: string;
   paidToConferenceBani: string;
+  coveredByAdvanceBani?: string;
   unpaidBani: string;
   isPersonalLocation: boolean;
   isOffsettingPair?: boolean;
@@ -779,6 +843,7 @@ export interface CommunityReportGroup {
   invoiceCount: number;
   invoicedBani: string;
   paidToConferenceBani: string;
+  coveredByAdvanceBani?: string;
   unpaidBani: string;
 }
 
@@ -803,6 +868,7 @@ export interface MonthlyCommunityReport {
     invoiceCount: number;
     invoicedBani: string;
     paidToConferenceBani: string;
+    coveredByAdvanceBani?: string;
     unpaidBani: string;
   };
 }

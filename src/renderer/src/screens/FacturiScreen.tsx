@@ -20,8 +20,15 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Wallet,
   X
 } from 'lucide-react';
+import {
+  getInvoiceAdvanceCoveredBani,
+  getInvoiceNetToPayBani,
+  isInvoiceFullyCoveredByAdvance,
+  isInvoicePartiallyCoveredByAdvance
+} from '@shared/advance';
 import { formatIban } from '@shared/iban';
 import { analyzeConsumptionAnomaly } from '@shared/consumption-anomaly';
 import { evaluateCashierRequestEligibility } from '@shared/cashier-request';
@@ -115,7 +122,10 @@ function buildMonthBuckets(invoices: InvoiceRecord[]): MonthBucket[] {
       monthKey,
       monthLabel: formatMonthLabel(monthKey),
       invoices: list,
-      subtotalBani: list.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n)
+      subtotalBani: list.reduce(
+        (acc, inv) => acc + (inv.isPaid ? stringToBani(inv.sumaBani) : getInvoiceNetToPayBani(inv)),
+        0n
+      )
     }));
 }
 
@@ -147,7 +157,9 @@ function isEligiblePayableInvoice(inv: InvoiceRecord): boolean {
     inv.classification === 'PAYABLE' &&
     !inv.isPaid &&
     !inv.activeTransferId &&
-    !inv.isHidden
+    !inv.isHidden &&
+    !inv.advanceOverAllocated &&
+    getInvoiceNetToPayBani(inv) > 0n
   );
 }
 
@@ -158,7 +170,10 @@ function isActiveLockedTransfer(inv: InvoiceRecord): boolean {
 function isAttentionInvoice(inv: InvoiceRecord): boolean {
   if (inv.isHidden) return false;
   if (isEligiblePayableInvoice(inv)) return false;
+  if (isInvoiceFullyCoveredByAdvance(inv)) return false;
   return (
+    Boolean(inv.advanceOverAllocated) ||
+    Boolean(inv.advancePortalPaidConflict) ||
     isActiveLockedTransfer(inv) ||
     (inv.classification !== 'PAYABLE' && inv.classification !== 'PAID')
   );
@@ -176,6 +191,13 @@ interface FacturiScreenProps {
   onOpenManualAttach: (invoice: InvoiceRecord) => void;
   onOpenPortalAlreadyPaidCashierOnly: (invoice: InvoiceRecord) => void;
   onRequestCashierAmount?: (invoice: InvoiceRecord) => void;
+  onOpenAdvanceAllocate?: (invoice: InvoiceRecord) => void;
+  onOpenAdvanceCreateSource?: (invoice: InvoiceRecord) => void;
+  onOpenAdvanceManageLocation?: (input: {
+    portalAccountId: string;
+    consumptionId: string;
+    locationName: string;
+  }) => void;
   onSetInvoiceHidden?: (invoiceRecordId: string, hidden: boolean, reason?: string) => Promise<void>;
   onSetInvoicesHiddenBulk?: (
     invoiceRecordIds: string[],
@@ -227,6 +249,9 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   onOpenManualAttach,
   onOpenPortalAlreadyPaidCashierOnly,
   onRequestCashierAmount,
+  onOpenAdvanceAllocate,
+  onOpenAdvanceCreateSource,
+  onOpenAdvanceManageLocation,
   onSetInvoiceHidden,
   onSetInvoicesHiddenBulk,
   onLoadInvoiceLines,
@@ -258,6 +283,8 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     canRequestCashier: boolean;
     isHideLocked: boolean;
     isPersonalLocation: boolean;
+    canAllocateAdvance: boolean;
+    canUseAsAdvanceSource: boolean;
   } | null>(null);
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
   const [linesStateById, setLinesStateById] = useState<Record<string, InvoiceLinesState>>({});
@@ -495,7 +522,11 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       .sort(([a], [b]) => compareYearsDesc(a, b))
       .map(([year, list]) => {
         const months = buildMonthBuckets(list);
-        const subtotalBani = list.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n);
+        const subtotalBani = list.reduce(
+          (acc, inv) =>
+            acc + (inv.isPaid ? stringToBani(inv.sumaBani) : getInvoiceNetToPayBani(inv)),
+          0n
+        );
         return {
           year,
           months,
@@ -537,7 +568,11 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       .map((g) => ({
         ...g,
         monthBuckets: buildMonthBuckets(g.invoices),
-        subtotalBani: g.invoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n)
+        subtotalBani: g.invoices.reduce(
+          (acc, inv) =>
+            acc + (inv.isPaid ? stringToBani(inv.sumaBani) : getInvoiceNetToPayBani(inv)),
+          0n
+        )
       }));
   }, [filteredInvoices, locationMap]);
 
@@ -547,7 +582,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   );
 
   const visiblePayableTotalBani = useMemo(
-    () => visiblePayableInvoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n),
+    () => visiblePayableInvoices.reduce((acc, inv) => acc + getInvoiceNetToPayBani(inv), 0n),
     [visiblePayableInvoices]
   );
 
@@ -571,7 +606,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   const exceedsHideLimit = selectedInvoices.length > MAX_HIDE_BATCH_SIZE;
 
   const selectedTotalBani = useMemo(
-    () => selectedInvoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n),
+    () => selectedInvoices.reduce((acc, inv) => acc + getInvoiceNetToPayBani(inv), 0n),
     [selectedInvoices]
   );
 
@@ -882,8 +917,17 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     const isPaidRow =
       inv.isPaid || inv.classification === 'PAID' || inv.activeTransferStatus === 'COMPLETED';
     const isPartialRow = !isPaidRow && inv.classification === 'PARTIAL_PAID';
+    const advanceCovered = getInvoiceAdvanceCoveredBani(inv);
+    const isFullAdvance = isInvoiceFullyCoveredByAdvance(inv);
+    const isPartialAdvance = isInvoicePartiallyCoveredByAdvance(inv);
+    const hasAdvanceConflict = Boolean(inv.advanceOverAllocated || inv.advancePortalPaidConflict);
+    const netToPayBani = getInvoiceNetToPayBani(inv);
     const badge = getInvoiceClassificationMeta(inv.classification);
-    const displayAmountBani = isPaidRow ? inv.sumaBani : inv.remainingBani;
+    const displayAmountBani = isPaidRow
+      ? inv.sumaBani
+      : advanceCovered > 0n
+        ? netToPayBani.toString(10)
+        : inv.remainingBani;
     const isNegative = stringToBani(displayAmountBani) < 0n;
     const isExpanded = expandedInvoiceId === inv.id;
     const linesState = linesStateById[inv.id];
@@ -895,7 +939,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     const isPersonalLocation =
       loc?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
     const dueBadge =
-      !isPaidRow && !inv.isHidden && inv.dueDate
+      !isPaidRow && !isFullAdvance && !inv.isHidden && inv.dueDate
         ? getRelativeDueDateBadge(inv.dueDate, renderNow)
         : null;
     const consumptionAnomaly =
@@ -1026,17 +1070,29 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
           {/* Amount */}
           <div className={`invoice-amount num ${isNegative ? 'credit' : ''}`}>
             <div>{formatRon(displayAmountBani)}</div>
-            {isPartialRow ? (
+            {isFullAdvance ? (
+              <div className="invoice-amount-sub num" style={{ color: 'var(--accent)' }}>
+                din avans ({formatRon(advanceCovered)})
+              </div>
+            ) : isPartialAdvance ? (
+              <div className="invoice-amount-sub num" style={{ color: 'var(--accent)' }}>
+                din {formatRon(inv.remainingBani)} · {formatRon(advanceCovered)} avans
+              </div>
+            ) : isPartialRow ? (
               <div className="invoice-amount-sub num">din {formatRon(inv.sumaBani)}</div>
             ) : null}
           </div>
 
           {/* Status Pill */}
           <div>
-            {inv.isPaid ||
-            inv.classification === 'PAID' ||
-            inv.activeTransferStatus === 'COMPLETED' ? (
+            {hasAdvanceConflict ? (
+              <span className="pill pill-amber">Verifică avans</span>
+            ) : inv.isPaid ||
+              inv.classification === 'PAID' ||
+              inv.activeTransferStatus === 'COMPLETED' ? (
               <span className="pill pill-green">Achitată</span>
+            ) : isFullAdvance ? (
+              <span className="pill pill-blue">Acoperită din avans</span>
             ) : inv.activeTransferStatus ? (
               (() => {
                 const pill = getActiveTransferPill(inv.activeTransferStatus);
@@ -1098,6 +1154,29 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                       portalAccount,
                       transfers
                     );
+                    const canAllocateAdvance = Boolean(
+                      onOpenAdvanceAllocate &&
+                        !inv.isHidden &&
+                        !isPaidRow &&
+                        !isActiveLockedTransfer(inv) &&
+                        loc?.rule !== 'SKIP_EXTERNAL_FUND' &&
+                        inv.classification !== 'CREDIT_OR_ZERO' &&
+                        inv.classification !== 'OFFSETTING_PAIR'
+                    );
+                    const alreadyActiveSource = Boolean(
+                      snapshot.advanceSources?.some(
+                        (s) => s.status === 'active' && s.sourceInvoiceRecordId === inv.id
+                      )
+                    );
+                    const canUseAsAdvanceSource = Boolean(
+                      onOpenAdvanceCreateSource &&
+                        !inv.isHidden &&
+                        (isPaidRow ||
+                          inv.activeTransferStatus === 'PORTAL_UPLOADED' ||
+                          inv.activeTransferStatus === 'CASHIER_NOTIFIED') &&
+                        stringToBani(inv.sumaBani) > 0n &&
+                        !alreadyActiveSource
+                    );
                     return {
                       invoice: inv,
                       anchorRect: rect,
@@ -1106,7 +1185,9 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                         onRequestCashierAmount && !isPersonalLocation && reqEligibility.eligible
                       ),
                       isHideLocked,
-                      isPersonalLocation
+                      isPersonalLocation,
+                      canAllocateAdvance,
+                      canUseAsAdvanceSource
                     };
                   });
                 }}
@@ -1127,6 +1208,37 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 {inv.providerName} · <span className="num">Nr. {inv.invoiceNumber}</span>
               </div>
             </div>
+
+            {/* Advance allocation summary strip (when allocated) */}
+            {advanceCovered > 0n ? (
+              <div className="advance-drawer-strip">
+                <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                  <Wallet size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  <span style={{ fontSize: 12.5 }}>
+                    Acoperit din avans:{' '}
+                    <strong className="num" style={{ color: 'var(--accent)' }}>
+                      {formatRon(advanceCovered)}
+                    </strong>
+                    {inv.advanceOverAllocated
+                      ? ' · Atenție: depășește restul raportat de portal!'
+                      : inv.advancePortalPaidConflict
+                        ? ' · Atenție: portalul arată factura ca achitată — verifică alocarea.'
+                        : netToPayBani > 0n
+                          ? ` · Rest de plată: ${formatRon(netToPayBani)}`
+                          : ' · Acoperită integral'}
+                  </span>
+                </div>
+                {onOpenAdvanceAllocate && !isPaidRow ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => onOpenAdvanceAllocate(inv)}
+                  >
+                    Gestionează avans
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* Primary human-first summary strip */}
             <div className="invoice-drawer-primary">
@@ -1992,16 +2104,19 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
             ) : null}
             {groupedByChurch.map((group, churchIdx) => {
               const ruleMeta = group.location ? getLocationRuleMeta(group.location.rule) : null;
-              const eligibleInGroup = group.invoices.filter(
-                (i) =>
-                  i.classification === 'PAYABLE' &&
-                  !i.isPaid &&
-                  !i.activeTransferId &&
-                  !i.isHidden
-              );
+              const eligibleInGroup = group.invoices.filter(isEligiblePayableInvoice);
               const allGroupSelected =
                 eligibleInGroup.length > 0 &&
                 eligibleInGroup.every((i) => selectedIds.has(i.id));
+              const availableAdvanceBani = (snapshot.advanceSources ?? [])
+                .filter(
+                  (s) =>
+                    s.status === 'active' &&
+                    group.location &&
+                    s.portalAccountId === group.location.portalAccountId &&
+                    s.consumptionId === group.location.consumptionId
+                )
+                .reduce((acc, s) => acc + stringToBani(s.remainingBani), 0n);
 
               return (
                 <section key={group.key} className="card" style={{ overflow: 'visible' }}>
@@ -2026,16 +2141,37 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                           ) : null}
                         </div>
                         <div className="card-header-meta">
-                          {group.location?.rule === 'PERSONAL_NO_CASHIER'
+                          {group.location?.rule === 'PERSONAL_NO_CASHIER' ||
+                          accountById.get(group.location?.portalAccountId ?? '')?.kind ===
+                            'personal'
                             ? 'Personal — fără trimitere la casier'
-                            : group.location?.cashierName
-                              ? `Casier: ${group.location.cashierName}`
-                              : 'Casier necompletat (configurează în Setări)'}
+                            : group.location?.rule === 'SKIP_EXTERNAL_FUND'
+                              ? 'Plătit din alt fond — exclusă din „De plată”'
+                              : group.location?.cashierName
+                                ? `Casier: ${group.location.cashierName}`
+                                : 'Casier necompletat (configurează în Setări)'}
                         </div>
                       </div>
                     </div>
 
-                    <div className="row" style={{ gap: 10 }}>
+                    <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                      {availableAdvanceBani > 0n && group.location ? (
+                        <button
+                          type="button"
+                          className="pill pill-blue advance-pill-btn num"
+                          title="Vezi sau gestionează sursele de avans ale acestei locații"
+                          onClick={() =>
+                            onOpenAdvanceManageLocation?.({
+                              portalAccountId: group.location!.portalAccountId,
+                              consumptionId: group.location!.consumptionId,
+                              locationName: group.locationName
+                            })
+                          }
+                        >
+                          <Wallet size={12} />
+                          Avans disponibil: {formatRon(availableAdvanceBani)}
+                        </button>
+                      ) : null}
                       {group.location && !group.location.balanceReconciled ? (
                         <span className="pill pill-amber">Sold parțial neverificat</span>
                       ) : null}
@@ -2311,7 +2447,9 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 canSelect,
                 canRequestCashier,
                 isHideLocked,
-                isPersonalLocation
+                isPersonalLocation,
+                canAllocateAdvance,
+                canUseAsAdvanceSource
               } = openMenu;
               const estimatedHeight = inv.isHidden ? 156 : 270;
               const spaceBelow = window.innerHeight - anchorRect.bottom - 12;
@@ -2447,35 +2585,50 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                           <FileText size={14} />
                           Vezi liniile facturii
                         </button>
+                        {canAllocateAdvance && onOpenAdvanceAllocate ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onOpenAdvanceAllocate(inv);
+                            }}
+                          >
+                            <Wallet size={14} />
+                            {getInvoiceAdvanceCoveredBani(inv) > 0n
+                              ? 'Gestionează avansul…'
+                              : 'Acoperă din avans…'}
+                          </button>
+                        ) : null}
+                        {canUseAsAdvanceSource && onOpenAdvanceCreateSource ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onOpenAdvanceCreateSource(inv);
+                            }}
+                          >
+                            <Wallet size={14} />
+                            Folosește ca sursă de avans
+                          </button>
+                        ) : null}
                         {!isHideLocked && onSetInvoiceHidden ? (
-                          <>
-                            <button
-                              type="button"
-                              className="menu-item"
-                              onClick={() => {
-                                closeAndClearSelection();
-                                void onSetInvoiceHidden(inv.id, true, 'Acoperită din avans');
-                              }}
-                            >
-                              <EyeOff size={14} />
-                              Ascunde — acoperită din avans
-                            </button>
-                            <button
-                              type="button"
-                              className="menu-item"
-                              onClick={() => {
-                                closeAndClearSelection();
-                                void onSetInvoiceHidden(
-                                  inv.id,
-                                  true,
-                                  'Biserică inactivă / nu o plătesc'
-                                );
-                              }}
-                            >
-                              <EyeOff size={14} />
-                              Ascunde — biserică inactivă
-                            </button>
-                          </>
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              closeAndClearSelection();
+                              void onSetInvoiceHidden(
+                                inv.id,
+                                true,
+                                'Biserică inactivă / nu o plătesc'
+                              );
+                            }}
+                          >
+                            <EyeOff size={14} />
+                            Ascunde — biserică inactivă
+                          </button>
                         ) : null}
                       </>
                     )}

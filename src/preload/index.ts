@@ -34,6 +34,15 @@ const api: WindowApi = {
   setInvoiceHidden: (input) => ipcRenderer.invoke(IPC_CHANNELS.invoiceSetHidden, input),
   setInvoicesHiddenBulk: (input) => ipcRenderer.invoke(IPC_CHANNELS.invoiceSetHiddenBulk, input),
 
+  // Invoice-level Advance Ledger
+  listAdvances: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceList, input ?? {}),
+  createAdvanceSource: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceCreateSource, input),
+  archiveAdvanceSource: (advanceSourceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceArchiveSource, { advanceSourceId }),
+  allocateAdvance: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceAllocate, input),
+  reverseAdvanceAllocation: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceReverseAllocation, input),
+
   // Bank & Batch Payment
   discoverSourceAccounts: () => ipcRenderer.invoke(IPC_CHANNELS.bankDiscoverSourceAccounts),
   saveGeorgeUserId: (userId) => ipcRenderer.invoke(IPC_CHANNELS.bankSaveGeorgeUserId, { userId }),

@@ -7,12 +7,16 @@
  */
 
 import type {
+  AdvanceAllocation,
+  AdvanceSource,
+  AdvanceSourceKind,
   AppSettings,
   BackupDocumentEntry,
   BackupExportResult,
   BackupImportPreview,
   BackupImportSummary,
   BackupMode,
+  BackupPortalAccountMeta,
   BackupRestoreConflict,
   BackupSourcePlatform,
   BankStatusEvidence,
@@ -152,6 +156,7 @@ export interface BackupPayloadV1 {
   formatVersion: 1;
   exportedAt: string;
   settings: Partial<AppSettings>;
+  portalAccounts?: BackupPortalAccountMeta[];
   locations: ChurchLocation[];
   transfers: PaymentTransfer[];
 }
@@ -164,6 +169,7 @@ export interface BackupPayloadV2 {
   mode: BackupMode;
   exportedAt: string;
   settings: Partial<AppSettings>;
+  portalAccounts?: BackupPortalAccountMeta[];
   locations: ChurchLocation[];
   transfers: PaymentTransfer[];
   documents: BackupDocumentEntry[];
@@ -173,6 +179,8 @@ export interface BackupPayloadV2 {
   cashierSettlements?: CashierSettlement[];
   importedStatementEntries?: ImportedStatementEntry[];
   hiddenInvoices?: HiddenInvoiceRecord[];
+  advanceSources?: AdvanceSource[];
+  advanceAllocations?: AdvanceAllocation[];
 }
 
 export type BackupPayload = BackupPayloadV1 | BackupPayloadV2;
@@ -297,6 +305,44 @@ export interface ILedgerStore {
     reason?: string;
     hiddenAt?: string;
   }): void;
+
+  // Invoice-level Advance Ledger (schema v11)
+  listAdvanceSources?(filter?: {
+    portalAccountId?: string;
+    consumptionId?: string;
+    includeArchived?: boolean;
+  }): AdvanceSource[];
+  getAdvanceSource?(advanceSourceId: string): AdvanceSource | null;
+  listAdvanceAllocations?(filter?: {
+    portalAccountId?: string;
+    consumptionId?: string;
+    advanceSourceId?: string;
+    targetInvoiceRecordId?: string;
+    includeReversed?: boolean;
+  }): AdvanceAllocation[];
+  createAdvanceSource?(input: {
+    portalAccountId: string;
+    consumptionId: string;
+    locationName?: string;
+    providerName?: string;
+    sourceKind: AdvanceSourceKind;
+    sourceInvoiceRecordId?: string | null;
+    sourceInvoiceNumber?: string;
+    sourceTransferId?: string | null;
+    initialAmountBani: string;
+    note?: string;
+  }): AdvanceSource;
+  archiveAdvanceSource?(advanceSourceId: string): AdvanceSource;
+  allocateAdvanceToInvoice?(input: {
+    advanceSourceId: string;
+    targetInvoiceRecordId: string;
+    allocatedBani: string;
+    note?: string;
+  }): { source: AdvanceSource; allocation: AdvanceAllocation };
+  reverseAdvanceAllocation?(
+    allocationId: string,
+    note?: string
+  ): { source: AdvanceSource; allocation: AdvanceAllocation };
 }
 
 export interface ISecretVault {
@@ -368,7 +414,11 @@ export interface IBackupCrypto {
 // 2. Browser Supervision & Signed Selector Manifest
 // ---------------------------------------------------------------------------
 
-export type BrowserProfileName = 'muntenia-portal' | 'bcr-george' | 'whatsapp-web';
+export type BrowserProfileName =
+  | 'muntenia-portal'
+  | `muntenia-portal-${string}`
+  | 'bcr-george'
+  | 'whatsapp-web';
 
 export interface ManagedBrowserSession {
   profile: BrowserProfileName;

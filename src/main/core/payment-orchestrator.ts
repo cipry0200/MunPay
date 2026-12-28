@@ -19,6 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { getInvoiceAdvanceCoveredBani } from '../../shared/advance';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { formatAnonymousStageLog, measureStageMetric, startMonotonicTimer } from './stage-telemetry';
 import {
@@ -27,7 +28,7 @@ import {
   MUNTENIA_CONFERENCE_BENEFICIARY,
   normalizeIban
 } from '../../shared/iban';
-import { formatRon, stringToBani } from '../../shared/money';
+import { baniToString, formatRon, stringToBani } from '../../shared/money';
 import { isValidRoPhone } from '../../shared/phone';
 import {
   buildPaymentReference,
@@ -332,9 +333,10 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         `Factura ${preview.invoiceNumber} are plată parțială pe portal și necesită verificare manuală.`
       );
     }
-    if (live.remainingBani !== undefined && live.remainingBani !== preview.amountBani) {
+    const expectedPortalRemaining = preview.invoiceRemainingBani ?? preview.amountBani;
+    if (live.remainingBani !== undefined && live.remainingBani !== expectedPortalRemaining) {
       throw new Error(
-        `Suma facturii ${preview.invoiceNumber} s-a modificat pe portal (${formatRon(live.remainingBani)} față de ${formatRon(preview.amountBani)}). Resincronizați și reconfirmați.`
+        `Suma facturii ${preview.invoiceNumber} s-a modificat pe portal (${formatRon(live.remainingBani)} față de ${formatRon(expectedPortalRemaining)}). Resincronizați și reconfirmați.`
       );
     }
     if (
@@ -493,8 +495,9 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
     const previews: PreparedPaymentPreview[] = [];
     const seenInvoiceIds = new Map<string, string>(); // invoiceId -> first locationName
     const seenRecordIds = new Set<string>();
-
-    for (const recordId of invoiceRecordIds) {
+    const allAccounts = this.deps.ledger.listPortalAccounts();
+    const hasChurchAccount = allAccounts.some((a) => a.kind === 'biserici');
+    const resolvedInvoices = invoiceRecordIds.map((recordId) => {
       if (seenRecordIds.has(recordId)) {
         throw new Error(`Factura (${recordId}) apare duplicat în selecția lotului.`);
       }
@@ -503,11 +506,23 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
       if (!inv) {
         throw new Error(`Factura selectată (${recordId}) nu a fost găsită.`);
       }
+      return inv;
+    });
+    const distinctAccountIds = new Set(resolvedInvoices.map((inv) => inv.portalAccountId));
+    const isMixedAccountBatch = distinctAccountIds.size > 1;
+
+    for (const inv of resolvedInvoices) {
       const loc = this.deps.ledger.getLocation(inv.portalAccountId, inv.consumptionId);
       const portalAccount = this.deps.ledger.getPortalAccount(inv.portalAccountId);
       const warnings: string[] = [];
       const minorNotes: string[] = [];
       const hardBlocks: string[] = [];
+
+      if (isMixedAccountBatch) {
+        hardBlocks.push(
+          'Nu poți combina în același lot de plată facturi din conturi diferite (District și Personal). Plătește pe rând din fiecare cont.'
+        );
+      }
 
       // 0. Post-restore reconciliation guard: block new bank payments until a full portal sync clears the flag
       if (settings.postRestoreSyncRequired) {
@@ -556,9 +571,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
 
       // 3. Code-enforced location rules
       if (loc?.rule === 'SKIP_EXTERNAL_FUND') {
-        hardBlocks.push('Locația este marcată „Fond extern” — blocată de la plata prin BCR George.');
-      } else if (loc?.rule === 'TRACK_ADVANCE') {
-        hardBlocks.push('Locația este marcată „Urmărire avans” — folosiți plata manuală asistată.');
+        hardBlocks.push('Locația este marcată „Plătit din alt fond” — exclusă de la plata prin BCR George.');
       }
 
       // 4. Hard destination IBAN allowlist wall
@@ -569,14 +582,32 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         );
       }
 
-      // 5. Source IBAN check (may be left blank — auto-detected from transfer-capable RON account in George)
-      const sourceIban = normalizeIban(settings.defaultSourceIban);
+      // 5. Source IBAN check (per-account first; never silently reuse church IBAN for personal payments)
+      const perAccountSource = settings.sourceIbanByAccountId?.[inv.portalAccountId]?.iban ?? '';
+      const rawSourceIban =
+        perAccountSource.trim() ||
+        (portalAccount?.kind === 'personal' && hasChurchAccount ? '' : settings.defaultSourceIban);
+      const sourceIban = normalizeIban(rawSourceIban);
       if (sourceIban && !isValidIban(sourceIban)) {
         hardBlocks.push('Contul bancar sursă (RON) configurat nu are un IBAN valid.');
       }
 
-      // 6. Amount sanity ceilings
-      const amountBani = stringToBani(inv.remainingBani);
+      // 6. Amount sanity ceilings (use net remaining after active advance allocations)
+      const portalRemainingBani = stringToBani(inv.remainingBani);
+      const advanceCoveredBani = getInvoiceAdvanceCoveredBani(inv);
+      if (inv.advanceOverAllocated || advanceCoveredBani > portalRemainingBani) {
+        hardBlocks.push(
+          'Alocarea din avans depășește restul raportat de portal. Anulează sau ajustează alocarea din avans înainte de plată.'
+        );
+      }
+      const amountBani = portalRemainingBani > advanceCoveredBani
+        ? portalRemainingBani - advanceCoveredBani
+        : 0n;
+      if (advanceCoveredBani > 0n && amountBani <= 0n) {
+        hardBlocks.push(
+          'Factura este acoperită integral din avans (0,00 RON de plată prin BCR George).'
+        );
+      }
       const exceedsWarningCeiling = amountBani > warnCeiling;
       const exceedsHardBlockCeiling = amountBani > hardCeiling;
       if (exceedsHardBlockCeiling) {
@@ -586,6 +617,11 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
       } else if (exceedsWarningCeiling) {
         warnings.push(
           `Sumă peste pragul de atenție (${formatRon(warnCeiling)}). Verificați atent înainte de confirmare.`
+        );
+      }
+      if (advanceCoveredBani > 0n && amountBani > 0n) {
+        minorNotes.push(
+          `Total factură ${formatRon(portalRemainingBani)}, acoperit din avans ${formatRon(advanceCoveredBani)} — se transferă prin BCR George diferența exactă de ${formatRon(amountBani)}.`
         );
       }
 
@@ -684,7 +720,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         whatsappPreviewProofText = buildLocationMessageText(settings, loc, {
           furnizor: inv.providerName,
           nrFactura: inv.invoiceNumber,
-          suma: formatRon(inv.remainingBani),
+          suma: formatRon(amountBani),
           dataPlata: 'la data confirmării plății',
           referinta: refResult.reference,
           templateMode: 'proof'
@@ -692,7 +728,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         whatsappPreviewReimbursementText = buildLocationMessageText(settings, loc, {
           furnizor: inv.providerName,
           nrFactura: inv.invoiceNumber,
-          suma: formatRon(inv.remainingBani),
+          suma: formatRon(amountBani),
           dataPlata: 'la data confirmării plății',
           referinta: refResult.reference,
           templateMode: 'reimbursement'
@@ -712,7 +748,9 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         locationName: inv.locationName,
         providerName: inv.providerName,
         issueDate: inv.issueDate,
-        amountBani: inv.remainingBani,
+        amountBani: baniToString(amountBani),
+        invoiceRemainingBani: inv.remainingBani,
+        advanceCoveredBani: baniToString(advanceCoveredBani),
         sourceIban,
         destinationIban: destIban,
         beneficiaryName: MUNTENIA_CONFERENCE_BENEFICIARY,

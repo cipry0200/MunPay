@@ -313,7 +313,24 @@ if (gotLock) {
 
     const browserSupervisor = new BrowserSessionSupervisor({
       userDataDir,
-      onLog: (level, msg) => redactor.record('browser', level, msg)
+      onLog: (level, msg) => redactor.record('browser', level, msg),
+      beforeActivateProcessWindow: async () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        try {
+          await mainWindow.webContents
+            .executeJavaScript(
+              '(() => { const el = document.activeElement; if (el && typeof el.blur === "function") el.blur(); })()',
+              false
+            )
+            .catch(() => undefined);
+          if (process.platform === 'darwin') {
+            mainWindow.blur();
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        } catch {
+          // Best-effort release of secureTextInput / focus before raising Chrome
+        }
+      }
     });
 
     // 3. Core Services & Adapters

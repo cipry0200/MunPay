@@ -8,6 +8,9 @@
 import { z } from 'zod';
 import { TRANSFER_STATUSES } from './fsm';
 import type {
+  AdvanceAllocation,
+  AdvanceOverview,
+  AdvanceSource,
   AppSettings,
   BackupExportResult,
   BackupImportPreview,
@@ -99,6 +102,49 @@ export const SetInvoicesHiddenBulkSchema = z.object({
   invoiceRecordIds: z.array(z.string().min(1).max(160)).min(1).max(200),
   hidden: z.boolean(),
   reason: z.string().trim().max(120).optional()
+});
+
+export const PositiveBaniSchema = z
+  .string()
+  .trim()
+  .regex(/^[1-9]\d{0,14}$/, 'Suma în bani trebuie să fie pozitivă.');
+
+export const ListAdvanceSchema = z
+  .object({
+    portalAccountId: z.string().min(1).max(64).optional(),
+    consumptionId: z.string().min(1).max(32).optional(),
+    includeArchived: z.boolean().optional(),
+    includeReversed: z.boolean().optional()
+  })
+  .optional();
+
+export const CreateAdvanceSourceSchema = z.object({
+  portalAccountId: z.string().min(1).max(64),
+  consumptionId: z.string().min(1).max(32),
+  locationName: z.string().trim().max(160).optional(),
+  providerName: z.string().trim().max(160).optional(),
+  sourceKind: z.enum(['invoice_paid', 'manual_credit']),
+  sourceInvoiceRecordId: z.string().min(1).max(160).optional(),
+  sourceInvoiceNumber: z.string().trim().max(80).optional(),
+  sourceTransferId: z.string().min(1).max(80).optional(),
+  initialAmountBani: PositiveBaniSchema,
+  note: z.string().trim().max(240).optional()
+});
+
+export const ArchiveAdvanceSourceSchema = z.object({
+  advanceSourceId: z.string().min(1).max(80)
+});
+
+export const AllocateAdvanceSchema = z.object({
+  advanceSourceId: z.string().min(1).max(80),
+  targetInvoiceRecordId: z.string().min(1).max(160),
+  allocatedBani: PositiveBaniSchema,
+  note: z.string().trim().max(240).optional()
+});
+
+export const ReverseAdvanceAllocationSchema = z.object({
+  allocationId: z.string().min(1).max(80),
+  note: z.string().trim().max(240).optional()
 });
 
 export const GetInvoiceLinesSchema = z.object({
@@ -269,7 +315,17 @@ export const UpdateSettingsSchema = z.object({
   advanceRequestTemplateTu: z.string().min(1).max(2000).optional(),
   advanceRequestTemplatePolite: z.string().min(1).max(2000).optional(),
   hasCompletedOnboarding: z.boolean().optional(),
-  localProofRetentionDays: z.union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)]).optional()
+  localProofRetentionDays: z.union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)]).optional(),
+  activePortalAccountId: z.string().min(1).max(64).nullable().optional(),
+  sourceIbanByAccountId: z
+    .record(
+      z.string().min(1).max(64),
+      z.object({
+        iban: z.union([z.literal(''), IbanSchema]),
+        label: z.string().trim().max(80)
+      })
+    )
+    .optional()
 });
 
 export const CleanupProofsSchema = z
@@ -329,12 +385,14 @@ export const ReportsExportPdfSchema = ReportsGenerateSchema;
 export const PortalHistoryScopeSchema = z.enum(['all', 'current_year', 'last_12_months']);
 
 export const PreviewPortalHistoryImportSchema = z.object({
-  scope: PortalHistoryScopeSchema.optional().default('all')
+  scope: PortalHistoryScopeSchema.optional().default('all'),
+  portalAccountId: z.string().min(1).max(64).nullable().optional()
 });
 
 export const CommitPortalHistoryImportSchema = z.object({
   scope: PortalHistoryScopeSchema.optional().default('all'),
-  downloadLocalPdfs: z.boolean().optional().default(false)
+  downloadLocalPdfs: z.boolean().optional().default(false),
+  portalAccountId: z.string().min(1).max(64).nullable().optional()
 });
 
 export const SaveGeorgeUserIdSchema = z.object({
@@ -382,6 +440,13 @@ export const IPC_CHANNELS = {
   locationUpdateConfig: 'location:updateConfig',
   invoiceSetHidden: 'invoice:setHidden',
   invoiceSetHiddenBulk: 'invoice:setHiddenBulk',
+
+  // Invoice-level Advance Ledger
+  advanceList: 'advance:list',
+  advanceCreateSource: 'advance:createSource',
+  advanceArchiveSource: 'advance:archiveSource',
+  advanceAllocate: 'advance:allocate',
+  advanceReverseAllocation: 'advance:reverseAllocation',
 
   // Bank & Batch Payment
   bankDiscoverSourceAccounts: 'bank:discoverSourceAccounts',
@@ -469,6 +534,21 @@ export interface WindowApi {
     input: z.infer<typeof SetInvoicesHiddenBulkSchema>
   ): Promise<DashboardSnapshot>;
 
+  // Invoice-level Advance Ledger
+  listAdvances(input?: z.infer<typeof ListAdvanceSchema>): Promise<AdvanceOverview>;
+  createAdvanceSource(input: z.infer<typeof CreateAdvanceSourceSchema>): Promise<AdvanceSource>;
+  archiveAdvanceSource(advanceSourceId: string): Promise<AdvanceSource>;
+  allocateAdvance(input: z.infer<typeof AllocateAdvanceSchema>): Promise<{
+    source: AdvanceSource;
+    allocation: AdvanceAllocation;
+  }>;
+  reverseAdvanceAllocation(
+    input: z.infer<typeof ReverseAdvanceAllocationSchema>
+  ): Promise<{
+    source: AdvanceSource;
+    allocation: AdvanceAllocation;
+  }>;
+
   // Bank & Batch Payment
   discoverSourceAccounts(): Promise<SourceAccountInfo[]>;
   saveGeorgeUserId(userId: string): Promise<void>;
@@ -525,10 +605,12 @@ export interface WindowApi {
   ): Promise<StatementCsvImportResult>;
   previewPortalHistoryImport(input?: {
     scope?: PortalHistoryScope;
+    portalAccountId?: string | null;
   }): Promise<PortalHistoryImportPreview>;
   commitPortalHistoryImport(input: {
     scope: PortalHistoryScope;
     downloadLocalPdfs: boolean;
+    portalAccountId?: string | null;
   }): Promise<PortalHistoryImportResult>;
   generateCommunityReport(
     input: z.input<typeof ReportsGenerateSchema>

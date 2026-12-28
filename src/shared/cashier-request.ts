@@ -5,9 +5,14 @@
  * and bank order identifiers.
  */
 
+import {
+  getInvoiceNetToPayBani,
+  isInvoiceFullyCoveredByAdvance,
+  isInvoicePartiallyCoveredByAdvance
+} from './advance';
 import { formatRoDateBucharest } from './date-ro';
 import { isNonLockingStatus } from './fsm';
-import { formatRon, stringToBani } from './money';
+import { formatRon } from './money';
 import { buildPaymentReference, DEFAULT_TEMPLATES, renderTemplate } from './templates';
 import type {
   AppSettings,
@@ -40,12 +45,8 @@ export interface CashierRequestSlipModel {
   cashierName: string | null;
 }
 
-function safeParseBani(value: string): bigint {
-  try {
-    return stringToBani(value);
-  } catch {
-    return 0n;
-  }
+function safeNetToPayBani(invoice: InvoiceRecord): bigint {
+  return getInvoiceNetToPayBani(invoice);
 }
 
 function isDummyReference(ref: string | null | undefined): boolean {
@@ -65,10 +66,16 @@ export function evaluateCashierRequestEligibility(
 ): CashierRequestEligibility {
   const hardBlocks: string[] = [];
   const warnings: string[] = [];
-  const remainingBani = safeParseBani(invoice.remainingBani);
+  const remainingBani = safeNetToPayBani(invoice);
 
   if (invoice.isHidden) {
     hardBlocks.push('Factura este ascunsă.');
+  }
+
+  if (isInvoiceFullyCoveredByAdvance(invoice)) {
+    hardBlocks.push(
+      'Factura este acoperită integral din avans — nu este necesară solicitarea sumei de la casier.'
+    );
   }
 
   if (location?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal') {
@@ -123,6 +130,11 @@ export function evaluateCashierRequestEligibility(
         `Factură achitată parțial — solicitarea folosește strict restul de plată (${formatRon(remainingBani)}), nu totalul facturii.`
       );
     }
+    if (isInvoicePartiallyCoveredByAdvance(invoice)) {
+      warnings.push(
+        `Factură parțial acoperită din avans — solicitarea folosește strict diferența rămasă (${formatRon(remainingBani)}).`
+      );
+    }
   }
 
   return {
@@ -149,7 +161,7 @@ export function buildCashierAmountRequestMessage(
       : settings.advanceRequestTemplatePolite?.trim() ||
         DEFAULT_TEMPLATES.advanceRequest.dumneavoastra;
 
-  const remainingBani = safeParseBani(invoice.remainingBani);
+  const remainingBani = safeNetToPayBani(invoice);
   const dueFormatted = invoice.dueDate ? formatRoDateBucharest(invoice.dueDate) : 'conform facturii';
   const ref = isDummyReference(invoice.referintaConferinta)
     ? invoice.invoiceNumber
@@ -179,7 +191,7 @@ export function buildCashierRequestSlipModel(
   invoice: InvoiceRecord,
   location: ChurchLocation | null | undefined
 ): CashierRequestSlipModel {
-  const remainingBani = safeParseBani(invoice.remainingBani);
+  const remainingBani = safeNetToPayBani(invoice);
   const ref = isDummyReference(invoice.referintaConferinta)
     ? null
     : buildPaymentReference(

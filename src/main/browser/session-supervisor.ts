@@ -29,11 +29,26 @@ import {
   type BrowserDiscoveryOptions
 } from './discovery';
 
-const PROFILE_DIR_MAP: Readonly<Record<BrowserProfileName, string>> = {
+const PROFILE_DIR_MAP: Readonly<Record<'muntenia-portal' | 'bcr-george' | 'whatsapp-web', string>> = {
   'muntenia-portal': 'muntenia-portal',
   'bcr-george': 'george-bcr',
   'whatsapp-web': 'whatsapp-web'
 };
+
+/**
+ * Resolves an isolated Chrome profile name per portal account so sessions and
+ * cookies from a District (`biserici`) account can never bleed into a Personal
+ * (`personal`) account.
+ */
+export function resolvePortalProfileName(portalAccountId?: string | null): BrowserProfileName {
+  const cleaned = (portalAccountId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  if (!cleaned) return 'muntenia-portal';
+  return `muntenia-portal-${cleaned}`;
+}
 
 const APP_LOCK_FILENAME = '.app-lock.json';
 const SINGLETON_LOCK_FILES = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'] as const;
@@ -118,7 +133,7 @@ export async function activateBrowserWindowByPid(
     const jxaScript =
       `ObjC.import('AppKit');` +
       `var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});` +
-      `if (app && !app.isNil()) { app.activateWithOptions(3); 'ok'; } else { 'missing'; }`;
+      `if (app && !app.isNil()) { app.activateWithOptions(3) ? 'ok' : 'denied'; } else { 'missing'; }`;
     return new Promise<boolean>((resolve) => {
       try {
         execFile(
@@ -421,6 +436,7 @@ export interface BrowserSessionSupervisorOptions {
   isProcessAlive?: (pid: number) => boolean;
   killProcessTree?: (pid: number) => Promise<void> | void;
   activateProcessWindow?: (pid: number) => Promise<boolean> | boolean;
+  beforeActivateProcessWindow?: () => Promise<void> | void;
   terminateGraceMs?: number;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
@@ -445,6 +461,7 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
   private readonly pidAliveCheck: (pid: number) => boolean;
   private readonly killTree: (pid: number) => Promise<void> | void;
   private readonly activateProcessWindow: (pid: number) => Promise<boolean> | boolean;
+  private readonly beforeActivateProcessWindow?: () => Promise<void> | void;
   private readonly terminateGraceMs: number;
   private readonly onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
   private readonly activeSessions = new Map<BrowserProfileName, ActiveSessionEntry>();
@@ -473,12 +490,24 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
     this.pidAliveCheck = options.isProcessAlive ?? isPidAlive;
     this.killTree = options.killProcessTree ?? defaultKillProcessTree;
     this.activateProcessWindow = options.activateProcessWindow ?? activateBrowserWindowByPid;
+    this.beforeActivateProcessWindow = options.beforeActivateProcessWindow;
     this.terminateGraceMs = options.terminateGraceMs ?? 5_000;
     this.onLog = options.onLog;
   }
 
   getProfileDir(profile: BrowserProfileName): string {
-    return join(this.profilesRootDir, PROFILE_DIR_MAP[profile]);
+    if (profile === 'muntenia-portal' || profile === 'bcr-george' || profile === 'whatsapp-web') {
+      return join(this.profilesRootDir, PROFILE_DIR_MAP[profile]);
+    }
+    const suffix = profile
+      .slice('muntenia-portal-'.length)
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+    if (!suffix) {
+      return join(this.profilesRootDir, 'muntenia-portal');
+    }
+    return join(this.profilesRootDir, `muntenia-portal-${suffix}`);
   }
 
   discoverBrowser(customPath?: string): BrowserDiscoveryResult {
@@ -529,6 +558,14 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
 
     const port = await this.reservePort();
     const args = buildCleanStockChromeArgs(port, profileDir, options.initialUrl, options.headless);
+
+    if (!options.headless && this.beforeActivateProcessWindow) {
+      try {
+        await this.beforeActivateProcessWindow();
+      } catch {
+        // Best-effort release of secureTextInput / focus before launching Chrome
+      }
+    }
 
     let childPid: number | null = null;
     try {
@@ -623,6 +660,11 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
       bringToFront: async () => {
         if (terminated || childPid === null || !this.pidAliveCheck(childPid)) {
           return;
+        }
+        try {
+          await this.beforeActivateProcessWindow?.();
+        } catch {
+          // Best-effort release of secureTextInput / focus before raising Chrome
         }
         try {
           await this.activateProcessWindow(childPid);

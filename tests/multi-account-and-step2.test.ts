@@ -1,0 +1,634 @@
+/**
+ * Milestone 1 tests: Active Account Switcher (`biserici` vs `personal`),
+ * per-account Chrome profile isolation, Backup V2 portalAccounts metadata,
+ * SQLite v10 migration (`TRACK_ADVANCE -> BANK_TRANSFER`), multi-account batch
+ * hard-block, per-account source IBAN isolation, and simplified Onboarding Step 2.
+ */
+
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  BrowserSessionSupervisor,
+  resolvePortalProfileName
+} from '../src/main/browser/session-supervisor';
+import { SelectorManifestService } from '../src/main/browser/selector-manifest';
+import { PaymentOrchestrator, PortalHistoryImporter } from '../src/main/core';
+import { applyLedgerMigrations, LATEST_SCHEMA_VERSION } from '../src/main/storage/ledger-schema';
+import { LedgerStore } from '../src/main/storage';
+import type {
+  BackupPayloadV2,
+  IBcrGeorgeAdapter,
+  IManualAttachAdapter,
+  IPortalAdapter,
+  ISecretVault,
+  IWhatsAppMessenger
+} from '../src/main/interfaces';
+import { Sidebar } from '../src/renderer/src/components/Sidebar';
+import { OnboardingSheet } from '../src/renderer/src/screens/OnboardingSheet';
+import { MUNTENIA_CONFERENCE_IBAN } from '../src/shared/iban';
+import type { AppSettings, ChurchLocation, InvoiceRecord, PortalAccount } from '../src/shared/types';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `munpay-m1-${prefix}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const SYNTH_CHURCH_ACCOUNT: PortalAccount = {
+  id: 'acc_district',
+  label: 'District Nord',
+  email: 'district@exemplu.ro',
+  kind: 'biserici',
+  hasStoredPassword: true,
+  lastSyncAt: '2026-12-28T10:00:00.000Z',
+  lastAnafSyncAt: '2026-12-28T09:00:00.000Z',
+  createdAt: '2026-12-01T10:00:00.000Z',
+  updatedAt: '2026-12-28T10:00:00.000Z'
+};
+
+const SYNTH_PERSONAL_ACCOUNT: PortalAccount = {
+  id: 'acc_personal',
+  label: 'Casa Parohială',
+  email: 'personal@exemplu.ro',
+  kind: 'personal',
+  hasStoredPassword: true,
+  lastSyncAt: '2026-12-28T10:00:00.000Z',
+  lastAnafSyncAt: '2026-12-28T09:00:00.000Z',
+  createdAt: '2026-12-01T10:00:00.000Z',
+  updatedAt: '2026-12-28T10:00:00.000Z'
+};
+
+function makeSynthInvoice(
+  portalAccountId: string,
+  consumptionId: string,
+  invoiceId: string,
+  overrides?: Partial<InvoiceRecord>
+): InvoiceRecord {
+  return {
+    id: `${portalAccountId}:${consumptionId}:${invoiceId}`,
+    portalAccountId,
+    consumptionId,
+    invoiceId,
+    locationName: portalAccountId === 'acc_personal' ? 'Casa Parohială' : 'Biserica Nord',
+    providerName: 'ENGIE EXEMPLU SA',
+    cif: 'RO123456',
+    invoiceNumber: `INV-${invoiceId}`,
+    referintaConferinta: `ENGIE/${consumptionId}/INV-${invoiceId}`,
+    issueDate: '2026-12-05',
+    dueDate: '2027-01-05',
+    sumaBani: '10000',
+    paidAmountBani: '0',
+    remainingBani: '10000',
+    currencyId: 'RON',
+    paidFlag: false,
+    paymentStatus: 0,
+    isPaid: false,
+    documentsBlobId: null,
+    hasAttachment: false,
+    opNumber: null,
+    opDate: null,
+    classification: 'PAYABLE',
+    blockingReason: null,
+    sharedSiblingLocations: [],
+    offsettingPairInvoiceIds: [],
+    destinationIban: MUNTENIA_CONFERENCE_IBAN,
+    payEnabled: true,
+    activeTransferId: null,
+    activeTransferStatus: null,
+    updatedAt: '2026-12-28T10:00:00.000Z',
+    ...overrides
+  };
+}
+
+describe('Per-account Chrome profile isolation', () => {
+  it('resolves distinct sanitized Chrome profile directories per portalAccountId', () => {
+    const userDataDir = makeTempDir('profiles');
+    const sup = new BrowserSessionSupervisor({ userDataDir });
+
+    expect(resolvePortalProfileName(null)).toBe('muntenia-portal');
+    expect(resolvePortalProfileName('')).toBe('muntenia-portal');
+    expect(resolvePortalProfileName('acc-district')).toBe('muntenia-portal-acc-district');
+    expect(resolvePortalProfileName('acc-personal')).toBe('muntenia-portal-acc-personal');
+    expect(resolvePortalProfileName('../evil/path')).toBe('muntenia-portal-evil_path');
+
+    const dirDistrict = sup.getProfileDir(resolvePortalProfileName('acc-district'));
+    const dirPersonal = sup.getProfileDir(resolvePortalProfileName('acc-personal'));
+    expect(dirDistrict).not.toBe(dirPersonal);
+    expect(dirDistrict).toContain('muntenia-portal-acc-district');
+    expect(dirPersonal).toContain('muntenia-portal-acc-personal');
+    expect(sup.getProfileDir('bcr-george')).toContain('george-bcr');
+    expect(sup.getProfileDir('whatsapp-web')).toContain('whatsapp-web');
+  });
+});
+
+describe('SQLite v10 migration & Backup V2 portalAccounts metadata', () => {
+  it('migrates legacy TRACK_ADVANCE locations to BANK_TRANSFER on v9 -> v10 upgrade', () => {
+    const dir = makeTempDir('mig-v10');
+    const dbPath = join(dir, 'ledger.sqlite');
+    const db = new DatabaseSync(dbPath, { readBigInts: true });
+    applyLedgerMigrations(db, 0);
+    db.exec(`INSERT INTO portal_accounts (id, label, email, kind, created_at, updated_at)
+             VALUES ('acc1', 'District', 'd@exemplu.ro', 'biserici', '2026-01-01', '2026-01-01');`);
+    db.exec(`INSERT INTO church_locations (portal_account_id, consumption_id, name, rule, updated_at)
+             VALUES ('acc1', '101', 'Biserica Test', 'TRACK_ADVANCE', '2026-01-01');`);
+    db.exec('PRAGMA user_version = 9;');
+
+    applyLedgerMigrations(db, 9);
+    const ver = db.prepare('PRAGMA user_version;').get() as { user_version: bigint };
+    const row = db
+      .prepare('SELECT rule FROM church_locations WHERE portal_account_id = ? AND consumption_id = ?')
+      .get('acc1', '101') as { rule: string };
+
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(10);
+    expect(Number(ver.user_version)).toBe(LATEST_SCHEMA_VERSION);
+    expect(row.rule).toBe('BANK_TRANSFER');
+    db.close();
+  });
+
+  it('exports portalAccounts metadata in Backup V2 and restores kind + normalizes TRACK_ADVANCE', () => {
+    const srcDir = makeTempDir('bkp-src');
+    const dstDir = makeTempDir('bkp-dst');
+    const srcLedger = new LedgerStore(join(srcDir, 'ledger.sqlite'));
+    srcLedger.open();
+    srcLedger.upsertPortalAccount({
+      id: SYNTH_CHURCH_ACCOUNT.id,
+      label: SYNTH_CHURCH_ACCOUNT.label,
+      email: SYNTH_CHURCH_ACCOUNT.email,
+      kind: 'biserici'
+    });
+    srcLedger.upsertPortalAccount({
+      id: SYNTH_PERSONAL_ACCOUNT.id,
+      label: SYNTH_PERSONAL_ACCOUNT.label,
+      email: SYNTH_PERSONAL_ACCOUNT.email,
+      kind: 'personal'
+    });
+    srcLedger.upsertLocationFromSync({
+      portalAccountId: SYNTH_PERSONAL_ACCOUNT.id,
+      consumptionId: '901',
+      name: 'Casa Parohială',
+      iban: MUNTENIA_CONFERENCE_IBAN,
+      payEnabled: true,
+      payOpEnabled: false,
+      dashboardBalanceBani: '0',
+      computedBalanceBani: '0',
+      balanceReconciled: true,
+      lastSyncAt: '2026-12-28T10:00:00.000Z'
+    });
+
+    const exported = srcLedger.exportBackupPayload({ formatVersion: 2 }) as BackupPayloadV2;
+    expect(exported.portalAccounts).toEqual(
+      expect.arrayContaining([
+        { id: 'acc_district', label: 'District Nord', kind: 'biserici' },
+        { id: 'acc_personal', label: 'Casa Parohială', kind: 'personal' }
+      ])
+    );
+
+    // Inject a legacy TRACK_ADVANCE rule in the incoming payload to verify normalization
+    const modifiedPayload: BackupPayloadV2 = {
+      ...exported,
+      locations: [
+        ...exported.locations,
+        {
+          portalAccountId: 'acc_district',
+          consumptionId: '202',
+          name: 'Biserica Legacy',
+          iban: MUNTENIA_CONFERENCE_IBAN,
+          payEnabled: true,
+          payOpEnabled: false,
+          rule: 'TRACK_ADVANCE',
+          cashierName: '',
+          cashierPhoneE164: '',
+          formality: 'tu',
+          sendReimbursementTemplate: false,
+          dashboardBalanceBani: '0',
+          computedBalanceBani: '0',
+          balanceReconciled: true,
+          lastSyncAt: '2026-12-28T10:00:00.000Z',
+          updatedAt: '2026-12-28T10:00:00.000Z'
+        }
+      ]
+    };
+
+    const dstLedger = new LedgerStore(join(dstDir, 'ledger.sqlite'));
+    dstLedger.open();
+    const summary = dstLedger.mergeBackupPayload(modifiedPayload);
+    expect(summary.warnings.some((w) => w.includes('TRACK_ADVANCE'))).toBe(true);
+    expect(dstLedger.getPortalAccount('acc_personal')?.kind).toBe('personal');
+    expect(dstLedger.getPortalAccount('acc_personal')?.label).toBe('Casa Parohială');
+    expect(dstLedger.getLocation('acc_district', '202')?.rule).toBe('BANK_TRANSFER');
+
+    srcLedger.close();
+    dstLedger.close();
+  });
+});
+
+describe('PaymentOrchestrator multi-account guards & scoped PortalHistoryImporter', () => {
+  it('hard-blocks mixed-account batches and prevents church IBAN leaking into personal payments', () => {
+    const dir = makeTempDir('orch-multi');
+    mkdirSync(dir, { recursive: true });
+    const ledger = new LedgerStore(join(dir, 'ledger.sqlite'));
+    ledger.open();
+    ledger.upsertPortalAccount({ id: 'acc_district', label: 'District', email: 'd@exemplu.ro', kind: 'biserici' });
+    ledger.upsertPortalAccount({ id: 'acc_personal', label: 'Personal', email: 'p@exemplu.ro', kind: 'personal' });
+    ledger.upsertLocationFromSync({
+      portalAccountId: 'acc_district',
+      consumptionId: '101',
+      name: 'Biserica Nord',
+      iban: MUNTENIA_CONFERENCE_IBAN,
+      payEnabled: true,
+      payOpEnabled: false,
+      dashboardBalanceBani: '10000',
+      computedBalanceBani: '10000',
+      balanceReconciled: true,
+      lastSyncAt: '2026-12-28T10:00:00.000Z'
+    });
+    ledger.upsertLocationFromSync({
+      portalAccountId: 'acc_personal',
+      consumptionId: '901',
+      name: 'Casa Parohială',
+      iban: MUNTENIA_CONFERENCE_IBAN,
+      payEnabled: true,
+      payOpEnabled: false,
+      dashboardBalanceBani: '10000',
+      computedBalanceBani: '10000',
+      balanceReconciled: true,
+      lastSyncAt: '2026-12-28T10:00:00.000Z'
+    });
+    ledger.replaceInvoicesForAccount('acc_district', [makeSynthInvoice('acc_district', '101', '1')]);
+    ledger.replaceInvoicesForAccount('acc_personal', [makeSynthInvoice('acc_personal', '901', '2')]);
+    ledger.updateSettings({
+      defaultSourceIban: 'RO49AAAA1B31007593840000',
+      defaultSourceLabel: 'Cont District'
+    });
+
+    const manifest = new SelectorManifestService({
+      bundledManifestPath: join(process.cwd(), 'selectors/muntenia-v1.json')
+    });
+    const orch = new PaymentOrchestrator({
+      ledger,
+      vault: {} as ISecretVault,
+      archiveFs: {} as never,
+      pdfVerifier: {} as never,
+      portalAdapter: {} as IPortalAdapter,
+      georgeAdapter: {} as IBcrGeorgeAdapter,
+      manualAttachAdapter: {} as IManualAttachAdapter,
+      whatsappMessenger: {} as IWhatsAppMessenger,
+      selectorManifest: manifest,
+      redactor: { record: () => {}, redactString: (s: string) => s, buildReport: () => ({ redactedText: '' }) } as never
+    });
+
+    const mixed = orch.prepareBatch(['acc_district:101:1', 'acc_personal:901:2']);
+    expect(mixed.every((p) => p.hardBlocks.some((b) => b.includes('conturi diferite')))).toBe(true);
+
+    // Personal account must NOT inherit church defaultSourceIban when its own isn't configured
+    const [personalPreview] = orch.prepareBatch(['acc_personal:901:2']);
+    expect(personalPreview!.sourceIban).toBe('');
+    expect(personalPreview!.isPersonalLocation).toBe(true);
+
+    // Per-account source IBAN works cleanly
+    ledger.updateSettings({
+      sourceIbanByAccountId: {
+        acc_personal: { iban: 'RO66BACX0000001234567890', label: 'Cont Personal' }
+      }
+    });
+    const [personalPreview2] = orch.prepareBatch(['acc_personal:901:2']);
+    expect(personalPreview2!.sourceIban).toBe('RO66BACX0000001234567890');
+
+    // PortalHistoryImporter respects portalAccountId filter
+    ledger.replaceInvoicesForAccount('acc_district', [
+      makeSynthInvoice('acc_district', '101', '10', { isPaid: true, paidFlag: true, paidAmountBani: '5000', remainingBani: '0', classification: 'PAID' })
+    ]);
+    ledger.replaceInvoicesForAccount('acc_personal', [
+      makeSynthInvoice('acc_personal', '901', '20', { isPaid: true, paidFlag: true, paidAmountBani: '7000', remainingBani: '0', classification: 'PAID' })
+    ]);
+    const importer = new PortalHistoryImporter({ ledger });
+    expect(importer.preview('all', 'acc_personal').newToImportCount).toBe(1);
+    expect(importer.preview('all', 'acc_personal').totalAmountBani).toBe('7000');
+    expect(importer.preview('all', 'acc_district').newToImportCount).toBe(1);
+    expect(importer.preview('all', 'acc_district').totalAmountBani).toBe('5000');
+
+    ledger.close();
+  });
+});
+
+describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
+  it('renders adaptive Sidebar switcher for 1, 2 (with attention dot), and 3+ accounts', () => {
+    const baseProps = {
+      activeTab: 'facturi' as const,
+      onSelectTab: () => {},
+      payableCount: 3,
+      attentionCount: 0,
+      activeBatch: null,
+      onOpenActiveBatch: () => {},
+      browserStatus: null,
+      whatsappMode: 'wa_me_manual' as const,
+      isDemoMode: false
+    };
+
+    const html1 = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        ...baseProps,
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT],
+        activePortalAccountId: 'acc_district',
+        onAddPortalAccount: () => {}
+      })
+    );
+    expect(html1).toContain('sidebar-account-single');
+    expect(html1).toContain('District Nord');
+
+    const html2 = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        ...baseProps,
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT, SYNTH_PERSONAL_ACCOUNT],
+        activePortalAccountId: 'acc_district',
+        attentionCountByAccountId: { acc_personal: 2 }
+      })
+    );
+    expect(html2).toContain('sidebar-account-seg');
+    expect(html2).toContain('Biserici');
+    expect(html2).toContain('Personal');
+    expect(html2).toContain('account-attention-dot');
+
+    const html3 = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        ...baseProps,
+        portalAccounts: [
+          SYNTH_CHURCH_ACCOUNT,
+          { ...SYNTH_CHURCH_ACCOUNT, id: 'acc_south', label: 'District Sud' },
+          SYNTH_PERSONAL_ACCOUNT
+        ],
+        activePortalAccountId: 'acc_district'
+      })
+    );
+    expect(html3).toContain('sidebar-account-multi');
+    expect(html3).toContain('<optgroup label="Biserici / District">');
+    expect(html3).toContain('<optgroup label="Personal">');
+  });
+
+  it('renders simplified OnboardingSheet Step 2 with 3 clear options, no TRACK_ADVANCE, and hides cashier fields for SKIP_EXTERNAL_FUND', () => {
+    const locations: ChurchLocation[] = [
+      {
+        portalAccountId: 'acc_district',
+        consumptionId: '101',
+        name: 'Biserica Normală',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'BANK_TRANSFER',
+        cashierName: 'Fr. Test',
+        cashierPhoneE164: '+40740111222',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        lastSyncAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: '2026-12-28T10:00:00.000Z'
+      },
+      {
+        portalAccountId: 'acc_district',
+        consumptionId: '102',
+        name: 'Librăria Externă',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'SKIP_EXTERNAL_FUND',
+        cashierName: 'Should Be Hidden',
+        cashierPhoneE164: '+40740999888',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        lastSyncAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: '2026-12-28T10:00:00.000Z'
+      }
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(OnboardingSheet, {
+        locations,
+        initialStep: 2,
+        settings: {
+          defaultSourceIban: '',
+          defaultSourceLabel: '',
+          allowedConferenceIbans: [MUNTENIA_CONFERENCE_IBAN],
+          amountWarningBani: '50000',
+          amountHardBlockBani: '1500000',
+          whatsappMode: 'wa_me_manual',
+          whatsappAutoSendTosAccepted: false,
+          customBrowserPath: '',
+          remoteManifestEnabled: false,
+          remoteManifestUrl: '',
+          proofTemplateTu: '',
+          proofTemplatePolite: '',
+          reimbursementTemplateTu: '',
+          reimbursementTemplatePolite: '',
+          hasStoredGeorgeUserId: false,
+          hasCompletedOnboarding: false,
+          manifestVersion: '1.0.0',
+          manifestGeorgeReady: true,
+          localProofRetentionDays: 30
+        } as AppSettings,
+        syncProgress: null,
+        onSavePortalAndSync: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveBankAndWhatsApp: async () => {},
+        onComplete: async () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+
+    expect(html).toContain('Plătesc și anunț casierul');
+    expect(html).toContain('Uz personal (fără casier)');
+    expect(html).toContain('Plătit din alt fond (nu intră la mine)');
+    expect(html).not.toContain('TRACK_ADVANCE');
+    expect(html).not.toContain('Evidență avans');
+    // Cashier fields rendered ONLY ONCE (for Biserica Normală, NOT for Librăria Externă!)
+    expect(html.match(/Nume casier/g)?.length).toBe(1);
+    expect(html).not.toContain('Should Be Hidden');
+  });
+
+  it('renders OnboardingSheet Step 1 with 1-vs-2 account selector and dual stage 2 escape hatch', () => {
+    const baseSettings = {
+      defaultSourceIban: '',
+      defaultSourceLabel: '',
+      allowedConferenceIbans: [MUNTENIA_CONFERENCE_IBAN],
+      amountWarningBani: '50000',
+      amountHardBlockBani: '1500000',
+      whatsappMode: 'wa_me_manual',
+      whatsappAutoSendTosAccepted: false,
+      customBrowserPath: '',
+      remoteManifestEnabled: false,
+      remoteManifestUrl: '',
+      proofTemplateTu: '',
+      proofTemplatePolite: '',
+      reimbursementTemplateTu: '',
+      reimbursementTemplatePolite: '',
+      hasStoredGeorgeUserId: false,
+      hasCompletedOnboarding: false,
+      manifestVersion: '1.0.0',
+      manifestGeorgeReady: true,
+      localProofRetentionDays: 30
+    } as AppSettings;
+
+    const htmlStep1Single = renderToStaticMarkup(
+      React.createElement(OnboardingSheet, {
+        portalAccounts: [],
+        locations: [],
+        initialStep: 1,
+        settings: baseSettings,
+        syncProgress: null,
+        onSavePortalAndSync: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveBankAndWhatsApp: async () => {},
+        onComplete: async () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+    expect(htmlStep1Single).toContain('Câte conturi e-utilitati vrei să conectezi?');
+    expect(htmlStep1Single).toContain('Un singur cont');
+    expect(htmlStep1Single).toContain('Două conturi (District + Personal)');
+    expect(htmlStep1Single).toContain('Conectează și continuă');
+    expect(htmlStep1Single).toContain('Configurez mai târziu');
+
+    const htmlStep1DualStage2 = renderToStaticMarkup(
+      React.createElement(OnboardingSheet, {
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT],
+        locations: [
+          {
+            portalAccountId: 'acc_district',
+            consumptionId: '101',
+            name: 'Biserica Nord',
+            iban: MUNTENIA_CONFERENCE_IBAN,
+            payEnabled: true,
+            payOpEnabled: false,
+            rule: 'BANK_TRANSFER',
+            cashierName: 'Fr. Test',
+            cashierPhoneE164: '+40740111222',
+            formality: 'tu',
+            sendReimbursementTemplate: false,
+            dashboardBalanceBani: '0',
+            computedBalanceBani: '0',
+            balanceReconciled: true,
+            lastSyncAt: '2026-12-28T10:00:00.000Z',
+            updatedAt: '2026-12-28T10:00:00.000Z'
+          }
+        ],
+        initialStep: 1,
+        initialSetupMode: 'dual',
+        initialAccountStage: 'second',
+        settings: baseSettings,
+        syncProgress: null,
+        onSavePortalAndSync: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveBankAndWhatsApp: async () => {},
+        onComplete: async () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+    expect(htmlStep1DualStage2).toContain('onboard-connected-chip');
+    expect(htmlStep1DualStage2).toContain('District Nord');
+    expect(htmlStep1DualStage2).toContain('1A. Cont Biserici / District');
+    expect(htmlStep1DualStage2).toContain('1B. Cont Personal / Casă Parohială');
+    expect(htmlStep1DualStage2).toContain('value="Casa Parohială"');
+    expect(htmlStep1DualStage2).toContain('Continui doar cu 1 cont');
+    expect(htmlStep1DualStage2).toContain('Conectează contul 2 și continuă');
+  });
+
+  it('groups OnboardingSheet Step 2 locations by account when 2 accounts exist and hides personal cashier fields', () => {
+    const locations: ChurchLocation[] = [
+      {
+        portalAccountId: 'acc_district',
+        consumptionId: '101',
+        name: 'Biserica Nord',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'BANK_TRANSFER',
+        cashierName: 'Fr. Test',
+        cashierPhoneE164: '+40740111222',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        lastSyncAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: '2026-12-28T10:00:00.000Z'
+      },
+      {
+        portalAccountId: 'acc_personal',
+        consumptionId: '901',
+        name: 'Casa Parohială Loc',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'PERSONAL_NO_CASHIER',
+        cashierName: 'Hidden Personal Cashier',
+        cashierPhoneE164: '+40740999777',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        lastSyncAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: '2026-12-28T10:00:00.000Z'
+      }
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(OnboardingSheet, {
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT, SYNTH_PERSONAL_ACCOUNT],
+        locations,
+        initialStep: 2,
+        settings: {
+          defaultSourceIban: '',
+          defaultSourceLabel: '',
+          allowedConferenceIbans: [MUNTENIA_CONFERENCE_IBAN],
+          amountWarningBani: '50000',
+          amountHardBlockBani: '1500000',
+          whatsappMode: 'wa_me_manual',
+          whatsappAutoSendTosAccepted: false,
+          customBrowserPath: '',
+          remoteManifestEnabled: false,
+          remoteManifestUrl: '',
+          proofTemplateTu: '',
+          proofTemplatePolite: '',
+          reimbursementTemplateTu: '',
+          reimbursementTemplatePolite: '',
+          hasStoredGeorgeUserId: false,
+          hasCompletedOnboarding: false,
+          manifestVersion: '1.0.0',
+          manifestGeorgeReady: true,
+          localProofRetentionDays: 30
+        } as AppSettings,
+        syncProgress: null,
+        onSavePortalAndSync: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveBankAndWhatsApp: async () => {},
+        onComplete: async () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+
+    expect(html.match(/onboard-account-group-header/g)?.length).toBe(2);
+    expect(html).toContain('District Nord');
+    expect(html).toContain('Casa Parohială');
+    expect(html).toContain('Personal / Casă Parohială');
+    expect(html.match(/Nume casier/g)?.length).toBe(1);
+    expect(html).not.toContain('Hidden Personal Cashier');
+  });
+});

@@ -91,30 +91,34 @@ export function getLocationRuleMeta(rule: LocationRule): {
   switch (rule) {
     case 'BANK_TRANSFER':
       return {
-        label: 'Transfer bancar normal',
-        shortLabel: 'Plată standard',
-        description: 'Facturile se achită prin BCR George și dovada se trimite casierului.',
+        label: 'Plătesc și anunț casierul',
+        shortLabel: 'Biserică (cu casier)',
+        description:
+          'Plată prin BCR George și dovadă pe WhatsApp. La fiecare plată poți alege să omiți mesajul.',
         tone: 'neutral'
       };
     case 'SKIP_EXTERNAL_FUND':
       return {
-        label: 'Fond separat (fără transfer bancar)',
-        shortLabel: 'Fond separat',
-        description: 'Nu se inițiază transfer din contul personal; rămâne exclusă de la plata automată.',
+        label: 'Plătit din alt fond (nu intră la mine)',
+        shortLabel: 'Alt fond',
+        description:
+          'Facturile acestei locații rămân vizibile pentru informare, dar nu intră în suma „De plată” și nu se achită din contul tău.',
         tone: 'amber'
       };
     case 'TRACK_ADVANCE':
       return {
-        label: 'Evidență avans / regularizare',
-        shortLabel: 'Evidență avans',
-        description: 'Blochează plata automată integrală pentru a verifica diferența de plată.',
-        tone: 'amber'
+        label: 'Plătesc și anunț casierul',
+        shortLabel: 'Biserică (cu casier)',
+        description:
+          'Plată prin BCR George și dovadă pe WhatsApp. Plățile din avans se gestionează acum direct în ecranul Facturi.',
+        tone: 'neutral'
       };
     case 'PERSONAL_NO_CASHIER':
       return {
-        label: 'Personal (fără casier)',
+        label: 'Uz personal (fără casier)',
         shortLabel: 'Personal',
-        description: 'După încărcarea dovezii pe portal, nu se trimite mesaj pe WhatsApp niciunui casier.',
+        description:
+          'Potrivit pentru casa parohială sau locuința personală. Achiți normal prin BCR George, iar dovada se încarcă pe portal fără mesaj către casier.',
         tone: 'blue'
       };
   }

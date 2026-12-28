@@ -46,6 +46,7 @@ import {
   SecretVault,
   type SafeStorageBackend
 } from '../src/main/storage';
+import { LATEST_SCHEMA_VERSION } from '../src/main/storage/ledger-schema';
 import { ReconcileBanner } from '../src/renderer/src/components/ReconcileBanner';
 import { IstoricDoveziScreen } from '../src/renderer/src/screens/IstoricDoveziScreen';
 
@@ -1447,7 +1448,7 @@ describe('4. Stage-by-stage SQLite v8 restart recovery (0 duplicate bank orders,
     const rawDb = new DatabaseSync(dbPath);
     const uv = (rawDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
     rawDb.close();
-    expect(uv).toBe(9);
+    expect(uv).toBe(LATEST_SCHEMA_VERSION);
 
     const store = new LedgerStore({ dbPath, backupsDir });
     store.open();

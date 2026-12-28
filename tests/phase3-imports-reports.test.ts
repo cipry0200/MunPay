@@ -1008,16 +1008,16 @@ describe('Phase 3 — Simplified 2-axis community reports & formula-safe CSV exp
 
     const headerLine = csv.slice(1).split('\r\n')[0]!;
     expect(headerLine).toBe(
-      'Perioada,Locatie,ID Consum,Furnizor,Nr Factura,Luna Factura,Data Emitere,Data Scadenta,Data Platii,Suma Factura (RON),Platit Conferintei (RON),Neachitat (RON),Personal,Status'
+      'Perioada,Locatie,ID Consum,Furnizor,Nr Factura,Luna Factura,Data Emitere,Data Scadenta,Data Platii,Suma Factura (RON),Platit Conferintei (RON),Acoperit din avans (RON),Neachitat (RON),Personal,Status'
     );
-    expect(headerLine.split(',')).toHaveLength(14);
+    expect(headerLine.split(',')).toHaveLength(15);
 
     expect(csv).toContain("'=CMD|' /C calc'!A0");
     expect(csv).toContain("'-1+1");
     expect(csv).toContain("'@SUM(1+1)");
     // Numeric amount column remains exact dot-decimal (not formula-prefixed)
-    expect(csv).toContain(',1234.56,0.00,1234.56,');
-    expect(csv).toContain(',20.00,0.00,20.00,');
+    expect(csv).toContain(',1234.56,0.00,0.00,1234.56,');
+    expect(csv).toContain(',20.00,0.00,0.00,20.00,');
     // RFC-4180 quoting preserved for commas & quotes
     expect(csv).toContain('"Safe, ""Quoted"" Co"');
 
@@ -1392,7 +1392,7 @@ describe('Wave 2A — Offsetting pairs, partial payments, account separation & h
     expect(csv).toContain('Compensată');
     expect(csv).toContain('Compensată (altă lună)');
     expect(csv).toContain('Achitat parțial');
-    expect(csv).toContain('40.00,60.00');
+    expect(csv).toContain('40.00,0.00,60.00');
 
     // Contradictions
     expect(byId(partialContra.id).hasDataContradiction).toBe(true);

@@ -12,18 +12,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { BrowserWindow, IpcMain } from 'electron';
 import {
+  AllocateAdvanceSchema,
+  ArchiveAdvanceSourceSchema,
   BackupExportSchema,
   BackupImportSchema,
   BackupPassphraseSchema,
   CleanupProofsSchema,
   CommitManualAttachSchema,
   CommitPortalHistoryImportSchema,
+  CreateAdvanceSourceSchema,
   DeletePortalAccountSchema,
   GetInvoiceLinesSchema,
   ImportCommitProofsSchema,
   ImportCommitStatementCsvSchema,
   InspectManualPdfSchema,
   IPC_CHANNELS,
+  ListAdvanceSchema,
   ListTransfersFilterSchema,
   ManualResolveReconcileSchema,
   MarkCashierNotifiedSchema,
@@ -36,6 +40,7 @@ import {
   RecoverMissingPdfSchema,
   ReportsExportPdfSchema,
   ReportsGenerateSchema,
+  ReverseAdvanceAllocationSchema,
   SaveGeorgeUserIdSchema,
   SavePortalAccountSchema,
   SendWhatsAppSchema,
@@ -47,6 +52,7 @@ import {
   UpdateLocationConfigSchema,
   UpdateSettingsSchema
 } from '../../shared/ipc-contracts';
+import { getInvoiceNetToPayBani } from '../../shared/advance';
 import { baniToString, stringToBani } from '../../shared/money';
 import { normalizeRoPhone } from '../../shared/phone';
 import { isDummyConferenceRef } from '../core/invoice-sync';
@@ -157,6 +163,7 @@ const SENSITIVE_SETTING_KEYS: ReadonlyArray<keyof AppSettings> = [
   'amountHardBlockBani',
   'defaultSourceIban',
   'defaultSourceLabel',
+  'sourceIbanByAccountId',
   'whatsappMode',
   'whatsappAutoSendTosAccepted',
   'customBrowserPath',
@@ -181,19 +188,11 @@ export function applyLocationRuleToInvoice(inv: InvoiceRecord, rule: LocationRul
     return {
       ...inv,
       classification: 'BLOCKED_RULE',
-      blockingReason: 'Locație marcată „Fond extern” — exclusă de la plata automată prin BCR George.'
+      blockingReason: 'Locație marcată „Plătit din alt fond” — exclusă de la plata prin BCR George.'
     };
   }
 
-  if (rule === 'TRACK_ADVANCE') {
-    return {
-      ...inv,
-      classification: 'BLOCKED_RULE',
-      blockingReason: 'Locație marcată „Urmărire avans” — plătiți diferența manual și atașați dovada.'
-    };
-  }
-
-  // BANK_TRANSFER or PERSONAL_NO_CASHIER: if previously BLOCKED_RULE, recompute cleanly
+  // BANK_TRANSFER, PERSONAL_NO_CASHIER, or legacy TRACK_ADVANCE: if previously BLOCKED_RULE, recompute cleanly
   if (inv.classification === 'BLOCKED_RULE') {
     if (isDummyConferenceRef(inv.referintaConferinta)) {
       return {
@@ -254,8 +253,16 @@ function buildDashboardSnapshot(deps: IpcHandlerDeps): DashboardSnapshot {
 
   let totalPayable = 0n;
   for (const inv of invoices) {
-    if (inv.classification === 'PAYABLE' && !inv.activeTransferId && !inv.isHidden) {
-      totalPayable += stringToBani(inv.remainingBani);
+    if (
+      inv.classification === 'PAYABLE' &&
+      !inv.activeTransferId &&
+      !inv.isHidden &&
+      !inv.advanceOverAllocated
+    ) {
+      const net = getInvoiceNetToPayBani(inv);
+      if (net > 0n) {
+        totalPayable += net;
+      }
     }
   }
 
@@ -298,7 +305,9 @@ function buildDashboardSnapshot(deps: IpcHandlerDeps): DashboardSnapshot {
     hasCompletedOnboarding: settings.hasCompletedOnboarding,
     postRestoreSyncRequired: Boolean(settings.postRestoreSyncRequired),
     postRestoreSyncReasonRo: settings.postRestoreSyncReasonRo ?? null,
-    placeholderAccountsCount
+    placeholderAccountsCount,
+    advanceSources: deps.ledger.listAdvanceSources?.({ includeArchived: true }) ?? [],
+    advanceAllocations: deps.ledger.listAdvanceAllocations?.({ includeReversed: true }) ?? []
   };
 }
 
@@ -1438,7 +1447,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
         vault: deps.vault,
         onAudit: (level, msg) => deps.redactor.record('import', level, msg)
       });
-    return importer.preview(input.scope);
+    return importer.preview(input.scope, input.portalAccountId ?? null);
   });
 
   handle(IPC_CHANNELS.importCommitPortalHistory, async (raw) => {
@@ -1459,6 +1468,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       async () => {
         const result = await importer.commit({
           scope: input.scope,
+          portalAccountId: input.portalAccountId ?? null,
           downloadLocalPdfs: input.downloadLocalPdfs,
           onProgress: (evt: PortalHistoryImportProgressEvent) => {
             const win = deps.getMainWindow();
@@ -1720,6 +1730,74 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       throw new Error('Deschiderea folderului nu este disponibilă.');
     }
     await deps.osActions.openProofFolder();
+  });
+
+  // -------------------------------------------------------------------------
+  // Invoice-level Advance Ledger
+  // -------------------------------------------------------------------------
+
+  handle(IPC_CHANNELS.advanceList, (raw) => {
+    const filter = ListAdvanceSchema.parse(raw ?? undefined);
+    return {
+      sources: deps.ledger.listAdvanceSources?.(filter) ?? [],
+      allocations: deps.ledger.listAdvanceAllocations?.(filter) ?? []
+    };
+  });
+
+  handle(IPC_CHANNELS.advanceCreateSource, (raw) => {
+    assertIdle();
+    const input = CreateAdvanceSourceSchema.parse(raw);
+    if (!deps.ledger.createAdvanceSource) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const created = deps.ledger.createAdvanceSource(input);
+    deps.getMainWindow()?.webContents.send(
+      IPC_CHANNELS.eventDashboardUpdated,
+      buildDashboardSnapshot(deps)
+    );
+    return created;
+  });
+
+  handle(IPC_CHANNELS.advanceArchiveSource, (raw) => {
+    assertIdle();
+    const { advanceSourceId } = ArchiveAdvanceSourceSchema.parse(raw);
+    if (!deps.ledger.archiveAdvanceSource) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const archived = deps.ledger.archiveAdvanceSource(advanceSourceId);
+    deps.getMainWindow()?.webContents.send(
+      IPC_CHANNELS.eventDashboardUpdated,
+      buildDashboardSnapshot(deps)
+    );
+    return archived;
+  });
+
+  handle(IPC_CHANNELS.advanceAllocate, (raw) => {
+    assertIdle();
+    const input = AllocateAdvanceSchema.parse(raw);
+    if (!deps.ledger.allocateAdvanceToInvoice) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const result = deps.ledger.allocateAdvanceToInvoice(input);
+    deps.getMainWindow()?.webContents.send(
+      IPC_CHANNELS.eventDashboardUpdated,
+      buildDashboardSnapshot(deps)
+    );
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceReverseAllocation, (raw) => {
+    assertIdle();
+    const { allocationId, note } = ReverseAdvanceAllocationSchema.parse(raw);
+    if (!deps.ledger.reverseAdvanceAllocation) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const result = deps.ledger.reverseAdvanceAllocation(allocationId, note);
+    deps.getMainWindow()?.webContents.send(
+      IPC_CHANNELS.eventDashboardUpdated,
+      buildDashboardSnapshot(deps)
+    );
+    return result;
   });
 
   // -------------------------------------------------------------------------

@@ -1105,8 +1105,8 @@ describe('Orchestrator OCR integration, retryPortalUpload re-verification, migra
     check.close();
     store.close();
 
-    expect(LATEST_SCHEMA_VERSION).toBe(9);
-    expect(ver.user_version).toBe(9);
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(9);
+    expect(ver.user_version).toBe(LATEST_SCHEMA_VERSION);
     expect(cols.some((c) => c.name === 'bank_printed_reference')).toBe(true);
   });
 

@@ -60,6 +60,8 @@ interface SetariScreenProps {
   browserStatus: BrowserDiscoveryResult | null;
   whatsappStatus: WhatsAppSessionStatus | null;
   needsKeychainReauth: boolean;
+  activePortalAccountId?: string | null;
+  autoOpenAddPortalToken?: number;
   theme: ThemeChoice;
   isDemoMode: boolean;
   onChangeTheme: (theme: ThemeChoice) => void;
@@ -104,6 +106,8 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
   browserStatus,
   whatsappStatus,
   needsKeychainReauth,
+  activePortalAccountId = null,
+  autoOpenAddPortalToken = 0,
   theme,
   isDemoMode,
   onChangeTheme,
@@ -129,6 +133,19 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
   const [portalKind, setPortalKind] = useState<PortalAccountKind>('biserici');
   const [portalBusy, setPortalBusy] = useState(false);
   const [portalError, setPortalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (autoOpenAddPortalToken > 0) {
+      setEditingPortalId(null);
+      setPortalLabel('');
+      setPortalEmail('');
+      setPortalPassword('');
+      setPortalKind(
+        portalAccounts.some((a) => a.kind === 'biserici') ? 'personal' : 'biserici'
+      );
+      setShowAddPortal(true);
+    }
+  }, [autoOpenAddPortalToken, portalAccounts]);
 
   // Imported placeholder account reconnect state
   const placeholderAccounts = portalAccounts.filter(
@@ -666,13 +683,41 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                 </div>
               </div>
             ) : (
-              locations.map((loc) => {
+              [...locations]
+                .sort((a, b) => {
+                  if (portalAccounts.length >= 2 && a.portalAccountId !== b.portalAccountId) {
+                    return a.portalAccountId.localeCompare(b.portalAccountId);
+                  }
+                  return a.name.localeCompare(b.name, 'ro');
+                })
+                .map((loc, idx, arr) => {
                 const key = `${loc.portalAccountId}:${loc.consumptionId}`;
                 const isOpen = expandedLocKey === key && locDraft !== null;
                 const ruleMeta = getLocationRuleMeta(loc.rule);
+                const ownerAccount = portalAccounts.find((a) => a.id === loc.portalAccountId);
+                const showAccountHeader =
+                  portalAccounts.length >= 2 &&
+                  (idx === 0 || arr[idx - 1]!.portalAccountId !== loc.portalAccountId);
 
                 return (
                   <div key={key} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
+                    {showAccountHeader && ownerAccount ? (
+                      <div
+                        style={{
+                          padding: '7px 20px',
+                          background: 'var(--bg-subtle)',
+                          borderBottom: '1px solid var(--border-hairline)',
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: 'var(--text-secondary)',
+                          letterSpacing: '0.02em',
+                          textTransform: 'uppercase'
+                        }}
+                      >
+                        {ownerAccount.kind === 'personal' ? 'Personal · ' : 'Biserici · '}
+                        {ownerAccount.label}
+                      </div>
+                    ) : null}
                     <div
                       className="settings-row"
                       style={{ borderBottom: 'none', cursor: 'pointer' }}
@@ -692,15 +737,19 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                             </span>
                           </div>
                           <div className="settings-row-desc">
-                            {loc.rule === 'PERSONAL_NO_CASHIER'
+                            {loc.rule === 'PERSONAL_NO_CASHIER' ||
+                            portalAccounts.find((a) => a.id === loc.portalAccountId)?.kind ===
+                              'personal'
                               ? 'Fără trimitere către casier'
-                              : loc.cashierName
-                                ? `${loc.cashierName}${
-                                    loc.cashierPhoneE164
-                                      ? ` · ${formatRoPhone(loc.cashierPhoneE164)}`
-                                      : ' · telefon lipsă'
-                                  }`
-                                : 'Apasă pentru a completa datele casierului'}
+                              : loc.rule === 'SKIP_EXTERNAL_FUND'
+                                ? 'Exclusă din totalul „De plată”'
+                                : loc.cashierName
+                                  ? `${loc.cashierName}${
+                                      loc.cashierPhoneE164
+                                        ? ` · ${formatRoPhone(loc.cashierPhoneE164)}`
+                                        : ' · telefon lipsă'
+                                    }`
+                                  : 'Apasă pentru a completa datele casierului'}
                           </div>
                         </div>
                       </div>
@@ -722,7 +771,9 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                           <label className="field-label">Regulă locație</label>
                           <select
                             className="select"
-                            value={locDraft.rule}
+                            value={
+                              locDraft.rule === 'TRACK_ADVANCE' ? 'BANK_TRANSFER' : locDraft.rule
+                            }
                             onChange={(e) =>
                               setLocDraft({
                                 ...locDraft,
@@ -730,13 +781,10 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                               })
                             }
                           >
-                            <option value="BANK_TRANSFER">Transfer bancar normal</option>
+                            <option value="BANK_TRANSFER">Plătesc și anunț casierul</option>
+                            <option value="PERSONAL_NO_CASHIER">Uz personal (fără casier)</option>
                             <option value="SKIP_EXTERNAL_FUND">
-                              Fond separat (exclus de la transfer automat)
-                            </option>
-                            <option value="TRACK_ADVANCE">Evidență avans / regularizare</option>
-                            <option value="PERSONAL_NO_CASHIER">
-                              Personal (fără trimitere la casier)
+                              Plătit din alt fond (nu intră la mine)
                             </option>
                           </select>
                           <span className="field-hint">
@@ -744,7 +792,7 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                           </span>
                         </div>
 
-                        {locDraft.rule !== 'PERSONAL_NO_CASHIER' ? (
+                        {locDraft.rule === 'BANK_TRANSFER' ? (
                           <>
                             <div className="grid-2">
                               <div className="field">
@@ -994,30 +1042,60 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
               </div>
             </div>
 
-            {settings.defaultSourceLabel || settings.defaultSourceIban ? (
-              <div
-                style={{
-                  fontSize: 12.5,
-                  color: 'var(--text-secondary)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  flexWrap: 'wrap'
-                }}
-              >
-                <span>
-                  Cont BCR folosit automat:{' '}
-                  <strong style={{ color: 'var(--text-primary)' }}>
-                    {settings.defaultSourceLabel || 'Contul meu'}
-                  </strong>
-                </span>
-                {settings.defaultSourceIban ? (
-                  <span className="mono" style={{ fontSize: 12 }}>
-                    · {formatIban(settings.defaultSourceIban)}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {portalAccounts.length >= 2 ? (
+                <div
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span>
+                    Cont activ pentru contul sursă BCR:{' '}
+                    <strong style={{ color: 'var(--text-primary)' }}>
+                      {portalAccounts.find((a) => a.id === activePortalAccountId)?.label ??
+                        portalAccounts[0]?.label}
+                    </strong>
                   </span>
-                ) : null}
-              </div>
-            ) : null}
+                  {activePortalAccountId &&
+                  settings.sourceIbanByAccountId?.[activePortalAccountId]?.iban ? (
+                    <span className="mono" style={{ fontSize: 12 }}>
+                      ·{' '}
+                      {formatIban(
+                        settings.sourceIbanByAccountId[activePortalAccountId]!.iban
+                      )}
+                    </span>
+                  ) : null}
+                </div>
+              ) : settings.defaultSourceLabel || settings.defaultSourceIban ? (
+                <div
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span>
+                    Cont BCR folosit automat:{' '}
+                    <strong style={{ color: 'var(--text-primary)' }}>
+                      {settings.defaultSourceLabel || 'Contul meu'}
+                    </strong>
+                  </span>
+                  {settings.defaultSourceIban ? (
+                    <span className="mono" style={{ fontSize: 12 }}>
+                      · {formatIban(settings.defaultSourceIban)}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
 
             {/* Amount safety ceilings */}
             <div

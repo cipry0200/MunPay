@@ -396,6 +396,46 @@ describe('Browser discovery, policy classification, and PID lock cleanup', () =>
     expect(activatedPids).toEqual([666666]);
   });
 
+  it('calls beforeActivateProcessWindow before spawning non-headless Chrome and before activating in bringToFront()', async () => {
+    const userDataDir = makeTempDir('release-secure-input');
+    const events: string[] = [];
+    const supervisor = new BrowserSessionSupervisor({
+      userDataDir,
+      terminateGraceMs: 50,
+      discoverOptions: {
+        platform: 'darwin',
+        fileExists: (p) => p.includes('Google Chrome')
+      },
+      reservePort: async () => 53457,
+      beforeActivateProcessWindow: async () => {
+        events.push('beforeActivate');
+      },
+      spawnStockProcess: () => {
+        events.push('spawn');
+        return { pid: 777777 };
+      },
+      isProcessAlive: (pid) => pid === 777777,
+      killProcessTree: vi.fn(),
+      activateProcessWindow: async (pid) => {
+        events.push(`activate:${pid}`);
+        return true;
+      },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ Browser: 'Chrome/138' }), { status: 200 })) as typeof fetch
+    });
+
+    const handle = await supervisor.launchCleanStockBrowser('muntenia-portal', {
+      initialUrl: 'https://muntenia.e-utilitati.ro/',
+      headless: false
+    });
+    expect(events).toEqual(['beforeActivate', 'spawn']);
+
+    await handle.bringToFront?.();
+    expect(events).toEqual(['beforeActivate', 'spawn', 'beforeActivate', 'activate:777777']);
+
+    await handle.terminate();
+  });
+
   it.skipIf(process.platform === 'win32')('reclaims orphan isolated Chrome referenced by SingletonLock symlink before launching clean stock Chrome', async () => {
     const userDataDir = makeTempDir('orphan-george');
     const profileDir = join(userDataDir, 'browser-profiles', 'george-bcr');
@@ -730,7 +770,7 @@ describe('MunteniaEUtilitatiAdapter', () => {
     expect(codeFill).toHaveBeenCalledWith('');
     expect(waitForURL).toHaveBeenCalledTimes(1);
     expect(result.portalAccountId).toBe('acc-1');
-    expect(closeProfile).toHaveBeenCalledWith('muntenia-portal');
+    expect(closeProfile).toHaveBeenCalledWith('muntenia-portal-acc-1');
   });
 
   it('parses nested dashboard HTML (.dashboard__item-header, .dashboard__amount labels + strong values) accurately', () => {

@@ -21,6 +21,8 @@ import { formatMonthLabel, formatRoDate, splitFriendlyError } from '@renderer/sr
 
 export interface RaportModalProps {
   locations: ChurchLocation[];
+  portalAccounts?: Array<{ id: string; label: string; kind: 'biserici' | 'personal' }>;
+  activePortalAccountId?: string | null;
   availableYears: number[];
   onGenerateReport: (input: {
     axis: ReportDateAxis;
@@ -64,6 +66,8 @@ const MONTH_OPTIONS = [
 
 export const RaportModal: React.FC<RaportModalProps> = ({
   locations,
+  portalAccounts = [],
+  activePortalAccountId = null,
   availableYears,
   onGenerateReport,
   onExportCsv,
@@ -75,6 +79,10 @@ export const RaportModal: React.FC<RaportModalProps> = ({
   const [year, setYear] = useState<number | null>(null);
   const [monthNum, setMonthNum] = useState<string>('all');
   const [selectedCommunityKey, setSelectedCommunityKey] = useState<string>('all');
+  const scopedLocations = useMemo(() => {
+    if (!activePortalAccountId || portalAccounts.length < 2) return locations;
+    return locations.filter((l) => l.portalAccountId === activePortalAccountId);
+  }, [locations, activePortalAccountId, portalAccounts.length]);
   const [report, setReport] = useState<MonthlyCommunityReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -111,12 +119,12 @@ export const RaportModal: React.FC<RaportModalProps> = ({
 
   const sortedChurches = useMemo(
     () =>
-      [...locations].sort(
+      [...scopedLocations].sort(
         (a, b) =>
           a.name.localeCompare(b.name, 'ro') ||
           a.portalAccountId.localeCompare(b.portalAccountId)
       ),
-    [locations]
+    [scopedLocations]
   );
 
   const yearChoices = useMemo(() => {
@@ -144,6 +152,7 @@ export const RaportModal: React.FC<RaportModalProps> = ({
 
   const isPersonalSelected = Boolean(
     selectedLocationObj?.rule === 'PERSONAL_NO_CASHIER' ||
+      portalAccounts.find((a) => a.id === (selectedCommunity.portalAccountId ?? activePortalAccountId))?.kind === 'personal' ||
       (report &&
         selectedCommunity.consumptionId &&
         report.rows.length > 0 &&
@@ -179,6 +188,10 @@ export const RaportModal: React.FC<RaportModalProps> = ({
     Boolean(report) &&
     pdfDisabledReason === null;
 
+  const effectivePortalAccountId =
+    selectedCommunity.portalAccountId ??
+    (portalAccounts.length >= 2 ? activePortalAccountId : null);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -188,7 +201,7 @@ export const RaportModal: React.FC<RaportModalProps> = ({
       axis,
       year,
       month: effectiveMonth,
-      portalAccountId: selectedCommunity.portalAccountId,
+      portalAccountId: effectivePortalAccountId,
       consumptionId: selectedCommunity.consumptionId
     })
       .then((res) => {
@@ -211,7 +224,7 @@ export const RaportModal: React.FC<RaportModalProps> = ({
     axis,
     year,
     effectiveMonth,
-    selectedCommunity.portalAccountId,
+    effectivePortalAccountId,
     selectedCommunity.consumptionId,
     onGenerateReport
   ]);
@@ -224,7 +237,7 @@ export const RaportModal: React.FC<RaportModalProps> = ({
         axis,
         year,
         month: effectiveMonth,
-        portalAccountId: selectedCommunity.portalAccountId,
+        portalAccountId: effectivePortalAccountId,
         consumptionId: selectedCommunity.consumptionId
       });
     } catch (err) {
@@ -244,7 +257,7 @@ export const RaportModal: React.FC<RaportModalProps> = ({
         axis,
         year,
         month: effectiveMonth,
-        portalAccountId: selectedCommunity.portalAccountId,
+        portalAccountId: effectivePortalAccountId,
         consumptionId: selectedCommunity.consumptionId
       });
       if (res.exported && !res.cancelled) {
@@ -439,59 +452,88 @@ export const RaportModal: React.FC<RaportModalProps> = ({
             </div>
           ) : report ? (
             <>
-              {/* 3 Clean Summary Cards */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
-                  gap: 10
-                }}
-              >
-                <div className="card card-padded" style={{ padding: '13px 16px' }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Facturat</div>
-                  <div className="num" style={{ fontSize: 19, fontWeight: 700, marginTop: 3 }}>
-                    {formatRon(report.totals.invoicedBani)}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }} className="num">
-                    {report.totals.invoiceCount}{' '}
-                    {report.totals.invoiceCount === 1 ? 'factură' : 'facturi'}
-                  </div>
-                </div>
+              {/* 3 (or 4 with advances) Clean Summary Cards */}
+              {(() => {
+                const hasAdvancesInReport =
+                  stringToBani(report.totals.coveredByAdvanceBani ?? '0') > 0n;
+                return (
+                  <>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                        gap: 10
+                      }}
+                    >
+                      <div className="card card-padded" style={{ padding: '13px 16px' }}>
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Facturat</div>
+                        <div className="num" style={{ fontSize: 19, fontWeight: 700, marginTop: 3 }}>
+                          {formatRon(report.totals.invoicedBani)}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }} className="num">
+                          {report.totals.invoiceCount}{' '}
+                          {report.totals.invoiceCount === 1 ? 'factură' : 'facturi'}
+                        </div>
+                      </div>
 
-                <div className="card card-padded" style={{ padding: '13px 16px' }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Plătit</div>
-                  <div
-                    className="num"
-                    style={{ fontSize: 19, fontWeight: 700, marginTop: 3, color: 'var(--green)' }}
-                  >
-                    {formatRon(report.totals.paidToConferenceBani)}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                    Confirmate către Conferință
-                  </div>
-                </div>
+                      <div className="card card-padded" style={{ padding: '13px 16px' }}>
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Plătit</div>
+                        <div
+                          className="num"
+                          style={{ fontSize: 19, fontWeight: 700, marginTop: 3, color: 'var(--green)' }}
+                        >
+                          {formatRon(report.totals.paidToConferenceBani)}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                          Confirmate către Conferință
+                        </div>
+                      </div>
 
-                <div className="card card-padded" style={{ padding: '13px 16px' }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Rămas de plată</div>
-                  <div
-                    className="num"
-                    style={{
-                      fontSize: 19,
-                      fontWeight: 700,
-                      marginTop: 3,
-                      color:
-                        stringToBani(report.totals.unpaidBani) > 0n
-                          ? 'var(--amber)'
-                          : 'var(--text-primary)'
-                    }}
-                  >
-                    {formatRon(report.totals.unpaidBani)}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                    Neachitat în perioada aleasă
-                  </div>
-                </div>
-              </div>
+                      {hasAdvancesInReport ? (
+                        <div className="card card-padded" style={{ padding: '13px 16px' }}>
+                          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                            Acoperit din avans
+                          </div>
+                          <div
+                            className="num"
+                            style={{
+                              fontSize: 19,
+                              fontWeight: 700,
+                              marginTop: 3,
+                              color: 'var(--accent)'
+                            }}
+                          >
+                            {formatRon(report.totals.coveredByAdvanceBani ?? '0')}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                            Scăzut din avansuri anterioare
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div className="card card-padded" style={{ padding: '13px 16px' }}>
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                          Rămas de plată
+                        </div>
+                        <div
+                          className="num"
+                          style={{
+                            fontSize: 19,
+                            fontWeight: 700,
+                            marginTop: 3,
+                            color:
+                              stringToBani(report.totals.unpaidBani) > 0n
+                                ? 'var(--amber)'
+                                : 'var(--text-primary)'
+                          }}
+                        >
+                          {formatRon(report.totals.unpaidBani)}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                          Neachitat în perioada aleasă
+                        </div>
+                      </div>
+                    </div>
 
               {report.groups.length === 0 ? (
                 <div className="card empty-state" style={{ padding: '28px 20px' }}>
@@ -566,6 +608,18 @@ export const RaportModal: React.FC<RaportModalProps> = ({
                             >
                               Plătit
                             </th>
+                            {hasAdvancesInReport ? (
+                              <th
+                                style={{
+                                  padding: '10px 12px',
+                                  fontWeight: 600,
+                                  textAlign: 'right',
+                                  whiteSpace: 'nowrap'
+                                }}
+                              >
+                                Avans
+                              </th>
+                            ) : null}
                             <th
                               style={{
                                 padding: '10px 14px',
@@ -627,6 +681,19 @@ export const RaportModal: React.FC<RaportModalProps> = ({
                               >
                                 {formatRon(g.paidToConferenceBani)}
                               </td>
+                              {hasAdvancesInReport ? (
+                                <td
+                                  style={{
+                                    padding: '10px 12px',
+                                    textAlign: 'right',
+                                    color: 'var(--accent)',
+                                    whiteSpace: 'nowrap'
+                                  }}
+                                  className="num"
+                                >
+                                  {formatRon(g.coveredByAdvanceBani ?? '0')}
+                                </td>
+                              ) : null}
                               <td
                                 style={{
                                   padding: '10px 14px',
@@ -736,6 +803,19 @@ export const RaportModal: React.FC<RaportModalProps> = ({
                                 >
                                   {formatRon(row.invoiceAmountBani)}
                                 </div>
+                                {stringToBani(row.coveredByAdvanceBani ?? '0') > 0n ? (
+                                  <div
+                                    className="num"
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: 'var(--accent)',
+                                      fontWeight: 600,
+                                      whiteSpace: 'nowrap'
+                                    }}
+                                  >
+                                    Din avans: {formatRon(row.coveredByAdvanceBani ?? '0')}
+                                  </div>
+                                ) : null}
                                 {stringToBani(row.unpaidBani) > 0n ? (
                                   <div
                                     className="num"
@@ -767,6 +847,9 @@ export const RaportModal: React.FC<RaportModalProps> = ({
                   </section>
                 </>
               )}
+                  </>
+                );
+              })()}
             </>
           ) : null}
         </div>

@@ -135,6 +135,7 @@ const HISTORY_PAGE_SIZE = 100;
 interface TransferHistoryRowProps {
   tr: PaymentTransfer;
   loc: ChurchLocation | undefined;
+  portalAccountKind?: PortalAccount['kind'];
   isExpanded: boolean;
   isBusy: boolean;
   onToggleExpand: (id: string) => void;
@@ -155,6 +156,7 @@ interface TransferHistoryRowProps {
 const TransferHistoryRow = memo<TransferHistoryRowProps>(({
   tr,
   loc,
+  portalAccountKind,
   isExpanded,
   isBusy,
   onToggleExpand,
@@ -200,7 +202,7 @@ const TransferHistoryRow = memo<TransferHistoryRowProps>(({
   const issueMonthKey = extractInvoiceMonthKey(tr.issueDate);
   const hasIssueMonth = issueMonthKey !== '0000-00';
   const hasCashierPhone = Boolean(loc?.cashierPhoneE164?.trim());
-  const isPersonal = loc?.rule === 'PERSONAL_NO_CASHIER';
+  const isPersonal = loc?.rule === 'PERSONAL_NO_CASHIER' || portalAccountKind === 'personal';
   const wasSkippedWa =
     tr.whatsappMode === 'skipped_user' || tr.whatsappMode === 'skipped_no_phone';
 
@@ -573,6 +575,7 @@ interface IstoricDoveziScreenProps {
   transfers: PaymentTransfer[];
   locations: ChurchLocation[];
   portalAccounts?: PortalAccount[];
+  activePortalAccountId?: string | null;
   busyTransferId: string | null;
   onOpenPdf: (pdfPath: string) => Promise<void>;
   onOpenTransferProof?: (transferId: string) => Promise<OpenTransferProofResult | void>;
@@ -597,6 +600,7 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
   transfers,
   locations,
   portalAccounts = [],
+  activePortalAccountId = null,
   busyTransferId,
   onOpenPdf,
   onOpenTransferProof,
@@ -614,6 +618,7 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
   onOpenReportModal
 }) => {
   const [search, setSearch] = useState('');
+  const [accountScope, setAccountScope] = useState<'active' | 'all'>('active');
   const [churchFilter, setChurchFilter] = useState<string>('all');
   const [monthFilter, setMonthFilter] = useState<string>('all');
   const [showFailedAttempts, setShowFailedAttempts] = useState(false);
@@ -637,6 +642,28 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
     return map;
   }, [portalAccounts]);
 
+  const accountKindById = useMemo(() => {
+    const map = new Map<string, PortalAccount['kind']>();
+    for (const acc of portalAccounts) {
+      map.set(acc.id, acc.kind);
+    }
+    return map;
+  }, [portalAccounts]);
+
+  const scopedTransfers = useMemo(() => {
+    if (accountScope === 'all' || !activePortalAccountId || portalAccounts.length < 2) {
+      return transfers;
+    }
+    return transfers.filter((tr) => tr.portalAccountId === activePortalAccountId);
+  }, [transfers, accountScope, activePortalAccountId, portalAccounts.length]);
+
+  const scopedLocations = useMemo(() => {
+    if (accountScope === 'all' || !activePortalAccountId || portalAccounts.length < 2) {
+      return locations;
+    }
+    return locations.filter((loc) => loc.portalAccountId === activePortalAccountId);
+  }, [locations, accountScope, activePortalAccountId, portalAccounts.length]);
+
   // Single-pass metadata index without building search haystacks until search is active
   const {
     nonExecutedCount,
@@ -651,14 +678,14 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
     const byKey = new Map<string, { portalAccountId: string; name: string }>();
     let nonExec = 0;
 
-    for (const loc of locations) {
+    for (const loc of scopedLocations) {
       byKey.set(`${loc.portalAccountId}:${loc.consumptionId}`, {
         portalAccountId: loc.portalAccountId,
         name: loc.name
       });
     }
 
-    for (const tr of transfers) {
+    for (const tr of scopedTransfers) {
       if (canSafelyDeleteTransfer(tr)) nonExec++;
       const m = getBillingMonthKey(tr);
       billingMonthById.set(tr.id, m);
@@ -696,7 +723,7 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
       billingMonthById,
       churchKeyById
     };
-  }, [transfers, locations, accountLabelById]);
+  }, [scopedTransfers, scopedLocations, accountLabelById]);
 
   const normalizedQuery = useMemo(() => normalizeSearchText(search), [search]);
   const hasSearchQuery = normalizedQuery.length > 0;
@@ -709,14 +736,14 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
   const transferHaystacks = useMemo(() => {
     if (!hasSearchQuery) return null;
     const map = new Map<string, string>();
-    for (const tr of transfers) {
+    for (const tr of scopedTransfers) {
       map.set(tr.id, buildTransferSearchHaystack(tr));
     }
     return map;
-  }, [transfers, hasSearchQuery]);
+  }, [scopedTransfers, hasSearchQuery]);
 
   const filtered = useMemo(() => {
-    return transfers
+    return scopedTransfers
       .filter((tr) => {
         if (!showFailedAttempts && isFailedAttemptStatus(tr.status)) return false;
         if (churchFilter !== 'all' && churchKeyById.get(tr.id) !== churchFilter) return false;
@@ -736,7 +763,7 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
         return b.createdAt.localeCompare(a.createdAt);
       });
   }, [
-    transfers,
+    scopedTransfers,
     showFailedAttempts,
     churchFilter,
     monthFilter,
@@ -814,6 +841,33 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
 
         {/* Filters */}
         <div className="col" style={{ gap: 10 }}>
+          {portalAccounts.length >= 2 && activePortalAccountId ? (
+            <div className="segmented" role="group" aria-label="Domeniu istoric" style={{ alignSelf: 'flex-start' }}>
+              <button
+                type="button"
+                className={`segmented-btn ${accountScope === 'active' ? 'active' : ''}`}
+                onClick={() => {
+                  setChurchFilter('all');
+                  setVisibleCount(HISTORY_PAGE_SIZE);
+                  setAccountScope('active');
+                }}
+              >
+                Doar contul activ
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn ${accountScope === 'all' ? 'active' : ''}`}
+                onClick={() => {
+                  setChurchFilter('all');
+                  setVisibleCount(HISTORY_PAGE_SIZE);
+                  setAccountScope('all');
+                }}
+              >
+                Toate conturile
+              </button>
+            </div>
+          ) : null}
+
           <div className="row" style={{ flexWrap: 'wrap', gap: 10 }}>
             <div style={{ position: 'relative', flex: '1 1 220px' }}>
               <Search
@@ -966,6 +1020,7 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
                 key={tr.id}
                 tr={tr}
                 loc={locationMap.get(`${tr.portalAccountId}:${tr.consumptionId}`)}
+                portalAccountKind={accountKindById.get(tr.portalAccountId)}
                 isExpanded={expandedId === tr.id}
                 isBusy={busyTransferId === tr.id}
                 onToggleExpand={handleToggleExpand}

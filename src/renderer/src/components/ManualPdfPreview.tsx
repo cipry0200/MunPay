@@ -9,12 +9,18 @@ import {
   Sparkles
 } from 'lucide-react';
 import { formatRon } from '@shared/money';
-import type { ChurchLocation, InvoiceRecord, ManualPdfInspection } from '@shared/types';
+import type {
+  ChurchLocation,
+  InvoiceRecord,
+  ManualPdfInspection,
+  PortalAccount
+} from '@shared/types';
 import { formatFileSize } from '@renderer/src/utils/formatters';
 
 interface ManualPdfPreviewProps {
   invoice: InvoiceRecord;
   location: ChurchLocation | undefined;
+  portalAccount?: PortalAccount | null;
   inspection: ManualPdfInspection | null;
   inspecting: boolean;
   committing: boolean;
@@ -34,6 +40,7 @@ interface ManualPdfPreviewProps {
 export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
   invoice,
   location,
+  portalAccount,
   inspection,
   inspecting,
   committing,
@@ -48,7 +55,8 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
   const [contradictionOverride, setContradictionOverride] = useState(false);
   const [skipWhatsApp, setSkipWhatsApp] = useState(false);
 
-  const isPersonal = location?.rule === 'PERSONAL_NO_CASHIER';
+  const isPersonal =
+    location?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
   const hasContradictions = (inspection?.contradictions.length ?? 0) > 0;
   const exceedsPortal4Mb =
     inspection !== null && !inspection.wasDownscaled && inspection.sizeBytes > 4_194_304;

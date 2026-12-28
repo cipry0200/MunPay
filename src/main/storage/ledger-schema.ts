@@ -8,6 +8,11 @@ import { NON_LOCKING_STATUSES, STATUS_PROTECTION_RANK } from '../../shared/fsm';
 import { DEFAULT_ALLOWED_CONFERENCE_IBANS } from '../../shared/iban';
 import { DEFAULT_TEMPLATES } from '../../shared/templates';
 import type {
+  AdvanceAllocation,
+  AdvanceAllocationStatus,
+  AdvanceSource,
+  AdvanceSourceKind,
+  AdvanceSourceStatus,
   AppSettings,
   CashierPaymentMethod,
   CashierRequest,
@@ -28,7 +33,7 @@ import type {
 
 export { STATUS_PROTECTION_RANK };
 
-export const LATEST_SCHEMA_VERSION = 9;
+export const LATEST_SCHEMA_VERSION = 11;
 
 export const NON_LOCKING_SQL_LIST = NON_LOCKING_STATUSES.map((s) => `'${s}'`).join(', ');
 
@@ -56,7 +61,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   postRestoreSyncRequired: false,
   postRestoreSyncReasonRo: null,
   lastRestoredBackupAt: null,
-  localProofRetentionDays: 30
+  localProofRetentionDays: 30,
+  activePortalAccountId: null,
+  sourceIbanByAccountId: {}
 };
 
 export type SqlRow = Record<string, unknown>;
@@ -343,11 +350,66 @@ export const SCHEMA_V5_TABLES_DDL = `
   );
 `;
 
+export const SCHEMA_V11_ADVANCE_DDL = `
+  CREATE TABLE IF NOT EXISTS advance_sources (
+    id TEXT PRIMARY KEY,
+    portal_account_id TEXT NOT NULL,
+    consumption_id TEXT NOT NULL,
+    location_name TEXT NOT NULL,
+    provider_name TEXT NOT NULL DEFAULT '',
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('invoice_paid', 'manual_credit')),
+    source_invoice_record_id TEXT,
+    source_invoice_number TEXT NOT NULL DEFAULT '',
+    source_transfer_id TEXT,
+    initial_amount_bani INTEGER NOT NULL CHECK(initial_amount_bani > 0),
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS ux_advance_source_invoice_active
+    ON advance_sources (source_invoice_record_id)
+    WHERE source_invoice_record_id IS NOT NULL AND status = 'active';
+
+  CREATE INDEX IF NOT EXISTS ix_advance_sources_location
+    ON advance_sources (portal_account_id, consumption_id, status);
+
+  CREATE TABLE IF NOT EXISTS advance_allocations (
+    id TEXT PRIMARY KEY,
+    advance_source_id TEXT NOT NULL,
+    target_invoice_record_id TEXT NOT NULL,
+    portal_account_id TEXT NOT NULL,
+    consumption_id TEXT NOT NULL,
+    target_invoice_id TEXT NOT NULL,
+    target_invoice_number TEXT NOT NULL,
+    target_provider_name TEXT NOT NULL,
+    target_issue_date TEXT NOT NULL,
+    allocated_bani INTEGER NOT NULL CHECK(allocated_bani > 0),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'reversed')),
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reversed_at TEXT,
+    FOREIGN KEY (advance_source_id) REFERENCES advance_sources(id) ON DELETE RESTRICT
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS ux_advance_alloc_pair_active
+    ON advance_allocations (advance_source_id, target_invoice_record_id)
+    WHERE status = 'active';
+
+  CREATE INDEX IF NOT EXISTS ix_advance_alloc_source
+    ON advance_allocations (advance_source_id, status);
+
+  CREATE INDEX IF NOT EXISTS ix_advance_alloc_target
+    ON advance_allocations (target_invoice_record_id, status);
+`;
+
 export function applyLedgerMigrations(db: DatabaseSync, fromVersion: number): void {
   if (fromVersion < 1) {
     db.exec(SCHEMA_V1_DDL);
     db.exec(SCHEMA_V4_TABLES_DDL);
     db.exec(SCHEMA_V5_TABLES_DDL);
+    db.exec(SCHEMA_V11_ADVANCE_DDL);
     db.exec('PRAGMA user_version = 1;');
   }
 
@@ -416,6 +478,17 @@ export function applyLedgerMigrations(db: DatabaseSync, fromVersion: number): vo
     }
     db.exec('PRAGMA user_version = 9;');
   }
+
+  if (fromVersion < 10) {
+    // TRACK_ADVANCE was removed from location rules in favor of invoice-level advance handling.
+    db.exec("UPDATE church_locations SET rule = 'BANK_TRANSFER' WHERE rule = 'TRACK_ADVANCE';");
+    db.exec('PRAGMA user_version = 10;');
+  }
+
+  if (fromVersion < 11) {
+    db.exec(SCHEMA_V11_ADVANCE_DDL);
+    db.exec('PRAGMA user_version = 11;');
+  }
 }
 
 export function mapPortalAccountRow(row: SqlRow): PortalAccount {
@@ -454,6 +527,25 @@ export function mapLocationRow(row: SqlRow): ChurchLocation {
 }
 
 export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
+  const isPaid = asBool(row.is_paid);
+  const activeTransferId = asNullableString(row.active_transfer_id);
+  const remainingStr = asString(row.remaining_bani, '0');
+  const advanceCoveredStr = asString(row.advance_covered_bani, '0');
+  const advanceCovered = BigInt(advanceCoveredStr || '0');
+  const remaining = BigInt(remainingStr || '0');
+  const advanceFields: Partial<InvoiceRecord> = {};
+  if (advanceCovered > 0n) {
+    const netToPay = isPaid ? 0n : remaining > advanceCovered ? remaining - advanceCovered : 0n;
+    advanceFields.advanceCoveredBani = advanceCovered.toString(10);
+    advanceFields.netToPayBani = netToPay.toString(10);
+    if (!isPaid && remaining < advanceCovered) {
+      advanceFields.advanceOverAllocated = true;
+    }
+    if (isPaid && !activeTransferId) {
+      advanceFields.advancePortalPaidConflict = true;
+    }
+  }
+
   return {
     id: asString(row.id),
     portalAccountId: asString(row.portal_account_id),
@@ -468,11 +560,11 @@ export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
     dueDate: asNullableString(row.due_date),
     sumaBani: asString(row.suma_bani, '0'),
     paidAmountBani: asString(row.paid_amount_bani, '0'),
-    remainingBani: asString(row.remaining_bani, '0'),
+    remainingBani: remainingStr,
     currencyId: asString(row.currency_id),
     paidFlag: asBool(row.paid_flag),
     paymentStatus: asNumber(row.payment_status, 0),
-    isPaid: asBool(row.is_paid),
+    isPaid,
     documentsBlobId: asNullableString(row.documents_blob_id),
     hasAttachment: asBool(row.has_attachment),
     opNumber: asNullableString(row.op_number),
@@ -483,12 +575,56 @@ export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
     offsettingPairInvoiceIds: asStringArray(row.offsetting_pair_invoice_ids_json),
     destinationIban: asString(row.destination_iban),
     payEnabled: asBool(row.pay_enabled),
-    activeTransferId: asNullableString(row.active_transfer_id),
+    activeTransferId,
     activeTransferStatus: asNullableString(row.active_transfer_status) as TransferStatus | null,
     isHidden: asBool(row.is_hidden),
     hiddenReason: asNullableString(row.hidden_reason),
     hiddenAt: asNullableString(row.hidden_at),
+    ...advanceFields,
     updatedAt: asString(row.updated_at)
+  };
+}
+
+export function mapAdvanceSourceRow(row: SqlRow): AdvanceSource {
+  const initial = BigInt(asString(row.initial_amount_bani, '0'));
+  const consumed = BigInt(asString(row.consumed_bani, '0'));
+  const remaining = initial > consumed ? initial - consumed : 0n;
+  return {
+    id: asString(row.id),
+    portalAccountId: asString(row.portal_account_id),
+    consumptionId: asString(row.consumption_id),
+    locationName: asString(row.location_name),
+    providerName: asString(row.provider_name),
+    sourceKind: asString(row.source_kind) as AdvanceSourceKind,
+    sourceInvoiceRecordId: asNullableString(row.source_invoice_record_id),
+    sourceInvoiceNumber: asString(row.source_invoice_number),
+    sourceTransferId: asNullableString(row.source_transfer_id),
+    initialAmountBani: initial.toString(10),
+    consumedBani: consumed.toString(10),
+    remainingBani: remaining.toString(10),
+    note: asString(row.note),
+    status: asString(row.status, 'active') as AdvanceSourceStatus,
+    createdAt: asString(row.created_at),
+    updatedAt: asString(row.updated_at)
+  };
+}
+
+export function mapAdvanceAllocationRow(row: SqlRow): AdvanceAllocation {
+  return {
+    id: asString(row.id),
+    advanceSourceId: asString(row.advance_source_id),
+    targetInvoiceRecordId: asString(row.target_invoice_record_id),
+    portalAccountId: asString(row.portal_account_id),
+    consumptionId: asString(row.consumption_id),
+    targetInvoiceId: asString(row.target_invoice_id),
+    targetInvoiceNumber: asString(row.target_invoice_number),
+    targetProviderName: asString(row.target_provider_name),
+    targetIssueDate: asString(row.target_issue_date),
+    allocatedBani: asString(row.allocated_bani, '0'),
+    status: asString(row.status, 'active') as AdvanceAllocationStatus,
+    note: asString(row.note),
+    createdAt: asString(row.created_at),
+    reversedAt: asNullableString(row.reversed_at)
   };
 }
 

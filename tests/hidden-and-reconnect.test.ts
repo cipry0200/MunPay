@@ -330,8 +330,8 @@ describe('Schema v6 migrations (v1/v2/v3/v5 -> v6)', () => {
 
       const checkDb = new DatabaseSync(dbPath);
       const uvRow = checkDb.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(Number(uvRow.user_version)).toBe(9);
-      expect(LATEST_SCHEMA_VERSION).toBe(9);
+      expect(Number(uvRow.user_version)).toBe(LATEST_SCHEMA_VERSION);
+      expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(9);
 
       const tables = (
         checkDb
@@ -1000,14 +1000,14 @@ describe('Isolated Demo bundle & Zero AI SDKs check', () => {
     expect(allDeps.filter((dep) => forbiddenPatterns.some((re) => re.test(dep)))).toEqual([]);
   });
 
-  it('aligns package.json version with demoData diagnostic appVersion at 0.4.2', () => {
+  it('aligns package.json version with demoData diagnostic appVersion at 0.5.0', () => {
     const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
       version: string;
     };
     const buildDemoDiag = (demoDataModule as Record<string, unknown>).buildDemoDiagnostics as
       | ((browser: unknown) => { appVersion: string })
       | undefined;
-    expect(pkg.version).toBe('0.4.2');
+    expect(pkg.version).toBe('0.5.0');
     if (typeof buildDemoDiag === 'function') {
       const diag = buildDemoDiag({
         found: true,

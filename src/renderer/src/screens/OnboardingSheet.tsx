@@ -23,12 +23,15 @@ import type {
   ChurchLocation,
   FormalityRegister,
   LocationRule,
+  PortalAccount,
+  PortalAccountKind,
   SyncProgressEvent,
   WhatsAppMode
 } from '@shared/types';
 import { getLocationRuleMeta, splitFriendlyError } from '@renderer/src/utils/formatters';
 
 interface OnboardingSheetProps {
+  portalAccounts?: PortalAccount[];
   locations: ChurchLocation[];
   settings: AppSettings;
   syncProgress: SyncProgressEvent | null;
@@ -36,6 +39,7 @@ interface OnboardingSheetProps {
     label: string;
     email: string;
     password: string;
+    kind: PortalAccountKind;
   }) => Promise<void>;
   onUpdateLocation: (input: {
     portalAccountId: string;
@@ -54,9 +58,12 @@ interface OnboardingSheetProps {
   onComplete: () => Promise<void>;
   onEnterDemoMode: () => void;
   initialStep?: 1 | 2 | 3 | 4;
+  initialSetupMode?: 'single' | 'dual';
+  initialAccountStage?: 'first' | 'second';
 }
 
 export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
+  portalAccounts = [],
   locations,
   settings,
   syncProgress,
@@ -65,7 +72,9 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
   onSaveBankAndWhatsApp,
   onComplete,
   onEnterDemoMode,
-  initialStep = 1
+  initialStep = 1,
+  initialSetupMode,
+  initialAccountStage
 }) => {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(initialStep);
   const sheetBodyRef = useRef<HTMLDivElement | null>(null);
@@ -76,12 +85,33 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
     }
   }, [step]);
 
+  const hasChurchAccount = portalAccounts.some((a) => a.kind === 'biserici');
+  const hasPersonalAccount = portalAccounts.some((a) => a.kind === 'personal');
+
+  const derivedSetupMode: 'single' | 'dual' =
+    initialSetupMode ?? (portalAccounts.length >= 2 ? 'dual' : 'single');
+  const derivedAccountStage: 'first' | 'second' =
+    initialAccountStage ??
+    (derivedSetupMode === 'dual' && hasChurchAccount && !hasPersonalAccount ? 'second' : 'first');
+  const derivedAccountKind: PortalAccountKind =
+    derivedSetupMode === 'dual' && derivedAccountStage === 'second'
+      ? hasPersonalAccount && !hasChurchAccount
+        ? 'biserici'
+        : 'personal'
+      : 'biserici';
+  const derivedLabel = derivedAccountKind === 'personal' ? 'Casa Parohială' : 'Districtul meu';
+
   // Step 1: Portal
-  const [label, setLabel] = useState('Districtul meu');
+  const [setupMode, setSetupMode] = useState<'single' | 'dual'>(derivedSetupMode);
+  const [accountStage, setAccountStage] = useState<'first' | 'second'>(derivedAccountStage);
+  const [accountKind, setAccountKind] = useState<PortalAccountKind>(derivedAccountKind);
+  const [label, setLabel] = useState(derivedLabel);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [portalBusy, setPortalBusy] = useState(false);
-  const [portalConnected, setPortalConnected] = useState(locations.length > 0);
+  const [portalConnected, setPortalConnected] = useState(
+    portalAccounts.length > 0 || locations.length > 0
+  );
   const [stepError, setStepError] = useState<string | null>(null);
 
   // Step 2: Inline location edits
@@ -134,19 +164,81 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
     }));
   }
 
+  function handleSelectSetupMode(nextMode: 'single' | 'dual') {
+    setSetupMode(nextMode);
+    setStepError(null);
+    if (nextMode === 'single') {
+      setAccountStage('first');
+      return;
+    }
+    if (portalAccounts.length === 1) {
+      const complementaryKind: PortalAccountKind =
+        portalAccounts[0]!.kind === 'personal' ? 'biserici' : 'personal';
+      setAccountStage('second');
+      setAccountKind(complementaryKind);
+      setLabel(complementaryKind === 'personal' ? 'Casa Parohială' : 'Districtul meu');
+      setEmail('');
+      setPassword('');
+      return;
+    }
+    if (portalAccounts.length === 0) {
+      setAccountStage('first');
+      setAccountKind('biserici');
+      if (!label.trim() || label === 'Casa Parohială') {
+        setLabel('Districtul meu');
+      }
+    }
+  }
+
   async function handleConnectPortal(e: React.FormEvent) {
     e.preventDefault();
-    if (!email.trim() || !password) return;
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) return;
+    if (setupMode === 'dual' && accountStage === 'second') {
+      const duplicate = portalAccounts.find(
+        (acc) => acc.email.trim().toLowerCase() === trimmedEmail.toLowerCase()
+      );
+      if (duplicate) {
+        setStepError(
+          `Emailul „${trimmedEmail}” este deja conectat pentru contul „${duplicate.label}”. Introdu emailul celuilalt cont sau continuă doar cu contul conectat.`
+        );
+        return;
+      }
+    }
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement) {
+      activeEl.blur();
+    }
     setPortalBusy(true);
     setStepError(null);
     try {
       await onSavePortalAndSync({
-        label: label.trim() || 'Districtul meu',
-        email: email.trim(),
-        password
+        label:
+          label.trim() ||
+          (accountKind === 'personal' ? 'Casa Parohială' : 'Districtul meu'),
+        email: trimmedEmail,
+        password,
+        kind: accountKind
       });
       setPortalConnected(true);
-      setStep(2);
+      const needsSecondAccount =
+        setupMode === 'dual' &&
+        accountStage === 'first' &&
+        ((accountKind === 'biserici' && !hasPersonalAccount) ||
+          (accountKind === 'personal' && !hasChurchAccount));
+      if (needsSecondAccount) {
+        const nextKind: PortalAccountKind = accountKind === 'personal' ? 'biserici' : 'personal';
+        setAccountStage('second');
+        setAccountKind(nextKind);
+        setLabel(nextKind === 'personal' ? 'Casa Parohială' : 'Districtul meu');
+        setEmail('');
+        setPassword('');
+        if (sheetBodyRef.current) {
+          sheetBodyRef.current.scrollTop = 0;
+        }
+      } else {
+        setStep(2);
+      }
     } catch (err) {
       setStepError(
         splitFriendlyError(
@@ -165,7 +257,8 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
     try {
       for (const loc of locations) {
         const draft = getLocDraft(loc);
-        if (draft.cashierPhone.trim() && !isValidRoPhone(draft.cashierPhone)) {
+        const needsCashier = draft.rule === 'BANK_TRANSFER';
+        if (needsCashier && draft.cashierPhone.trim() && !isValidRoPhone(draft.cashierPhone)) {
           setStepError(
             `Numărul de telefon pentru „${loc.name}” nu are un format românesc valid (ex: 0740 123 456).`
           );
@@ -175,9 +268,9 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
         await onUpdateLocation({
           portalAccountId: loc.portalAccountId,
           consumptionId: loc.consumptionId,
-          rule: draft.rule,
-          cashierName: draft.cashierName.trim(),
-          cashierPhone: draft.cashierPhone.trim(),
+          rule: draft.rule === 'TRACK_ADVANCE' ? 'BANK_TRANSFER' : draft.rule,
+          cashierName: needsCashier ? draft.cashierName.trim() : '',
+          cashierPhone: needsCashier ? draft.cashierPhone.trim() : '',
           formality: draft.formality,
           sendReimbursementTemplate: loc.sendReimbursementTemplate
         });
@@ -280,7 +373,159 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                 </div>
               </div>
 
+              <div className="field" style={{ gap: 8 }}>
+                <label className="field-label">Câte conturi e-utilitati vrei să conectezi?</label>
+                <div
+                  className="onboard-mode-grid"
+                  role="radiogroup"
+                  aria-label="Număr conturi e-utilitati"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={setupMode === 'single'}
+                    className={`onboard-mode-card ${setupMode === 'single' ? 'active' : ''}`}
+                    onClick={() => handleSelectSetupMode('single')}
+                    disabled={portalBusy}
+                  >
+                    <span className="onboard-mode-radio" aria-hidden="true" />
+                    <span className="onboard-mode-copy">
+                      <span className="onboard-mode-title">Un singur cont</span>
+                      <span className="onboard-mode-desc">
+                        Doar contul bisericilor (district) sau doar un cont personal.
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={setupMode === 'dual'}
+                    className={`onboard-mode-card ${setupMode === 'dual' ? 'active' : ''}`}
+                    onClick={() => handleSelectSetupMode('dual')}
+                    disabled={portalBusy}
+                  >
+                    <span className="onboard-mode-radio" aria-hidden="true" />
+                    <span className="onboard-mode-copy">
+                      <span className="onboard-mode-title">
+                        Două conturi (District + Personal)
+                      </span>
+                      <span className="onboard-mode-desc">
+                        Conectezi acum și contul bisericilor, și contul personal (casă parohială).
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {portalAccounts.length > 0 ? (
+                <div className="onboard-connected-list" aria-label="Conturi deja conectate">
+                  {portalAccounts.map((acc) => {
+                    const count = locations.filter((l) => l.portalAccountId === acc.id).length;
+                    return (
+                      <div key={acc.id} className="onboard-connected-chip">
+                        <CheckCircle2
+                          size={15}
+                          color="var(--green)"
+                          style={{ flexShrink: 0 }}
+                          aria-hidden="true"
+                        />
+                        <div className="onboard-connected-info">
+                          <span className="onboard-connected-name">{acc.label}</span>
+                          <span className="onboard-connected-email">{acc.email}</span>
+                        </div>
+                        <span
+                          className={`pill ${acc.kind === 'personal' ? 'pill-amber' : 'pill-green'}`}
+                        >
+                          {acc.kind === 'personal' ? 'Personal' : 'Biserici'}
+                        </span>
+                        <span className="onboard-connected-count num">
+                          {count} {count === 1 ? 'locație' : 'locații'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+
               <div className="card card-padded col" style={{ gap: 13 }}>
+                {setupMode === 'dual' ? (
+                  <div className="onboard-dual-stepper" aria-label="Etapele conectării duble">
+                    <div
+                      className={`onboard-dual-pill ${hasChurchAccount ? 'done' : ''} ${
+                        accountStage === 'first' ? 'active' : ''
+                      }`}
+                    >
+                      {hasChurchAccount ? (
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                      ) : (
+                        <Building2 size={14} aria-hidden="true" />
+                      )}
+                      <span>1A. Cont Biserici / District</span>
+                    </div>
+                    <div
+                      className={`onboard-dual-pill ${hasPersonalAccount ? 'done' : ''} ${
+                        accountStage === 'second' ? 'active' : ''
+                      }`}
+                    >
+                      {hasPersonalAccount ? (
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                      ) : (
+                        <Home size={14} aria-hidden="true" />
+                      )}
+                      <span>1B. Cont Personal / Casă Parohială</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="field">
+                    <label className="field-label">Tip cont</label>
+                    <div
+                      className="segmented"
+                      role="group"
+                      aria-label="Tipul contului de portal"
+                      style={{ alignSelf: 'flex-start' }}
+                    >
+                      <button
+                        type="button"
+                        className={`segmented-btn ${accountKind === 'biserici' ? 'active' : ''}`}
+                        onClick={() => {
+                          setAccountKind('biserici');
+                          if (!label.trim() || label === 'Casa Parohială') {
+                            setLabel('Districtul meu');
+                          }
+                        }}
+                      >
+                        <Building2 size={13} strokeWidth={1.8} />
+                        Biserici / District
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-btn ${accountKind === 'personal' ? 'active' : ''}`}
+                        onClick={() => {
+                          setAccountKind('personal');
+                          if (!label.trim() || label === 'Districtul meu') {
+                            setLabel('Casa Parohială');
+                          }
+                        }}
+                      >
+                        <Home size={13} strokeWidth={1.8} />
+                        Personal / Casă Parohială
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {setupMode === 'dual' && accountStage === 'second' ? (
+                  <div className="onboard-loc-note-inline">
+                    <Info
+                      size={14}
+                      color="var(--accent)"
+                      style={{ marginTop: 1, flexShrink: 0 }}
+                    />
+                    <span>
+                      Al doilea cont folosește un profil Chrome separat — sesiunile de portal nu se
+                      amestecă.
+                    </span>
+                  </div>
+                ) : null}
                 <div className="field">
                   <label className="field-label">Denumire cont (pentru tine)</label>
                   <input
@@ -288,7 +533,9 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                     className="input"
                     value={label}
                     onChange={(e) => setLabel(e.target.value)}
-                    placeholder="Ex: Districtul Centru"
+                    placeholder={
+                      accountKind === 'personal' ? 'Ex: Casa Parohială' : 'Ex: Districtul Centru'
+                    }
                   />
                 </div>
                 <div className="grid-2">
@@ -383,8 +630,10 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                     2. Biserici și Casieri
                   </h2>
                   <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                    Asociază fiecărei biserici numele casierului și numărul WhatsApp. Poți modifica
-                    oricând aceste date din Setări.
+                    Alege pe scurt cum gestionezi fiecare locație și cui trimiți dovada pe
+                    WhatsApp. Poți lăsa datele casierului necompletate acum și să le adaugi oricând
+                    din Setări. Dacă o anumită factură se plătește din avans sau fără mesaj, decizi
+                    direct la momentul plății.
                   </p>
                 </div>
                 {locations.length > 0 ? (
@@ -405,13 +654,192 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                     actualizare a facturilor din portal.
                   </p>
                 </div>
+              ) : portalAccounts.length >= 2 ? (
+                <div className="col" style={{ gap: 16 }}>
+                  {[...portalAccounts]
+                    .sort((a, b) => {
+                      if (a.kind === b.kind) return 0;
+                      return a.kind === 'biserici' ? -1 : 1;
+                    })
+                    .map((acc) => {
+                      const accLocs = locations.filter((l) => l.portalAccountId === acc.id);
+                      if (accLocs.length === 0) return null;
+                      return (
+                        <div key={acc.id} className="onboard-account-group">
+                          <div className="onboard-account-group-header">
+                            <div className="row" style={{ gap: 9, minWidth: 0 }}>
+                              <div
+                                className={`onboard-loc-icon ${acc.kind === 'personal' ? 'personal' : ''}`}
+                                aria-hidden="true"
+                              >
+                                {acc.kind === 'personal' ? (
+                                  <Home size={15} strokeWidth={1.8} />
+                                ) : (
+                                  <Building2 size={15} strokeWidth={1.8} />
+                                )}
+                              </div>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="onboard-loc-title">{acc.label}</div>
+                                <div className="onboard-loc-subtitle">
+                                  {acc.kind === 'personal'
+                                    ? 'Personal / Casă Parohială'
+                                    : 'Biserici / District'}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="onboard-count-pill num">
+                              {accLocs.length} {accLocs.length === 1 ? 'locație' : 'locații'}
+                            </span>
+                          </div>
+                          <div className="onboard-loc-list">
+                            {accLocs.map((loc) => {
+                              const draft = getLocDraft(loc);
+                              const effectiveRule: LocationRule =
+                                draft.rule === 'TRACK_ADVANCE' ? 'BANK_TRANSFER' : draft.rule;
+                              const ruleMeta = getLocationRuleMeta(effectiveRule);
+                              const needsCashier = effectiveRule === 'BANK_TRANSFER';
+                              const isPersonal = effectiveRule === 'PERSONAL_NO_CASHIER';
+                              return (
+                                <div
+                                  key={`${loc.portalAccountId}:${loc.consumptionId}`}
+                                  className="onboard-loc-card"
+                                >
+                                  <div className="onboard-loc-header">
+                                    <div className="onboard-loc-identity">
+                                      <div
+                                        className={`onboard-loc-icon ${!needsCashier ? 'personal' : ''}`}
+                                        aria-hidden="true"
+                                      >
+                                        {isPersonal ? (
+                                          <Home size={16} strokeWidth={1.8} />
+                                        ) : (
+                                          <Building2 size={16} strokeWidth={1.8} />
+                                        )}
+                                      </div>
+                                      <div style={{ minWidth: 0 }}>
+                                        <div className="onboard-loc-title">{loc.name}</div>
+                                        <div className="onboard-loc-subtitle">
+                                          {effectiveRule === 'BANK_TRANSFER'
+                                            ? 'Plată prin BCR George și dovadă pe WhatsApp'
+                                            : effectiveRule === 'PERSONAL_NO_CASHIER'
+                                              ? 'Plată din contul tău, fără mesaje pe WhatsApp'
+                                              : 'Exclusă din totalul „De plată”'}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <select
+                                      className="select onboard-loc-select"
+                                      aria-label={`Gestionare facturi pentru ${loc.name}`}
+                                      value={effectiveRule}
+                                      onChange={(e) =>
+                                        patchLocDraft(loc, {
+                                          rule: e.target.value as LocationRule
+                                        })
+                                      }
+                                    >
+                                      <option value="BANK_TRANSFER">
+                                        Plătesc și anunț casierul
+                                      </option>
+                                      <option value="PERSONAL_NO_CASHIER">
+                                        Uz personal (fără casier)
+                                      </option>
+                                      <option value="SKIP_EXTERNAL_FUND">
+                                        Plătit din alt fond (nu intră la mine)
+                                      </option>
+                                    </select>
+                                  </div>
+
+                                  {!needsCashier ? (
+                                    <div className="onboard-loc-note">
+                                      <Info
+                                        size={15}
+                                        color="var(--text-tertiary)"
+                                        style={{ marginTop: 2, flexShrink: 0 }}
+                                      />
+                                      <span>{ruleMeta.description}</span>
+                                    </div>
+                                  ) : (
+                                    <div className="onboard-loc-body">
+                                      <div className="onboard-loc-grid">
+                                        <div className="field">
+                                          <label className="field-label">Nume casier</label>
+                                          <input
+                                            type="text"
+                                            className="input"
+                                            value={draft.cashierName}
+                                            onChange={(e) =>
+                                              patchLocDraft(loc, { cashierName: e.target.value })
+                                            }
+                                            placeholder="Ex: Fr. Mihai"
+                                          />
+                                        </div>
+                                        <div className="field">
+                                          <label className="field-label">Telefon WhatsApp</label>
+                                          <input
+                                            type="tel"
+                                            className="input num"
+                                            value={draft.cashierPhone}
+                                            onChange={(e) =>
+                                              patchLocDraft(loc, { cashierPhone: e.target.value })
+                                            }
+                                            placeholder="0740 123 456"
+                                          />
+                                        </div>
+                                      </div>
+
+                                      <div className="onboard-loc-addressing">
+                                        <span className="onboard-loc-addressing-label">
+                                          Adresare în mesaj
+                                        </span>
+                                        <div
+                                          className="segmented"
+                                          role="group"
+                                          aria-label={`Adresare pentru ${loc.name}`}
+                                        >
+                                          <button
+                                            type="button"
+                                            className={`segmented-btn ${draft.formality === 'tu' ? 'active' : ''}`}
+                                            onClick={() => patchLocDraft(loc, { formality: 'tu' })}
+                                          >
+                                            Per-tu (Salut!)
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className={`segmented-btn ${
+                                              draft.formality === 'dumneavoastra' ? 'active' : ''
+                                            }`}
+                                            onClick={() =>
+                                              patchLocDraft(loc, { formality: 'dumneavoastra' })
+                                            }
+                                          >
+                                            Politețe (Bună ziua!)
+                                          </button>
+                                        </div>
+                                      </div>
+                                      <div className="onboard-loc-hint">
+                                        La fiecare plată vei putea alege din nou dacă trimiți sau nu
+                                        mesajul către casier.
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
               ) : (
                 <div className="onboard-loc-list">
                   {locations.map((loc) => {
                     const draft = getLocDraft(loc);
-                    const ruleMeta = getLocationRuleMeta(draft.rule);
-                    const isPersonal = draft.rule === 'PERSONAL_NO_CASHIER';
-                    const isSpecialNonPersonal = !isPersonal && draft.rule !== 'BANK_TRANSFER';
+                    const effectiveRule: LocationRule =
+                      draft.rule === 'TRACK_ADVANCE' ? 'BANK_TRANSFER' : draft.rule;
+                    const ruleMeta = getLocationRuleMeta(effectiveRule);
+                    const needsCashier = effectiveRule === 'BANK_TRANSFER';
+                    const isPersonal = effectiveRule === 'PERSONAL_NO_CASHIER';
                     return (
                       <div
                         key={`${loc.portalAccountId}:${loc.consumptionId}`}
@@ -420,7 +848,7 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                         <div className="onboard-loc-header">
                           <div className="onboard-loc-identity">
                             <div
-                              className={`onboard-loc-icon ${isPersonal ? 'personal' : ''}`}
+                              className={`onboard-loc-icon ${!needsCashier ? 'personal' : ''}`}
                               aria-hidden="true"
                             >
                               {isPersonal ? (
@@ -432,29 +860,32 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                             <div style={{ minWidth: 0 }}>
                               <div className="onboard-loc-title">{loc.name}</div>
                               <div className="onboard-loc-subtitle">
-                                {draft.rule === 'BANK_TRANSFER'
-                                  ? 'Plată bancară și mesaj casier'
-                                  : ruleMeta.shortLabel}
+                                {effectiveRule === 'BANK_TRANSFER'
+                                  ? 'Plată prin BCR George și dovadă pe WhatsApp'
+                                  : effectiveRule === 'PERSONAL_NO_CASHIER'
+                                    ? 'Plată din contul tău, fără mesaje pe WhatsApp'
+                                    : 'Exclusă din totalul „De plată”'}
                               </div>
                             </div>
                           </div>
 
                           <select
                             className="select onboard-loc-select"
-                            aria-label={`Regulă de plată pentru ${loc.name}`}
-                            value={draft.rule}
+                            aria-label={`Gestionare facturi pentru ${loc.name}`}
+                            value={effectiveRule}
                             onChange={(e) =>
                               patchLocDraft(loc, { rule: e.target.value as LocationRule })
                             }
                           >
-                            <option value="BANK_TRANSFER">Transfer bancar normal</option>
-                            <option value="SKIP_EXTERNAL_FUND">Fond separat (fără transfer)</option>
-                            <option value="TRACK_ADVANCE">Evidență avans</option>
-                            <option value="PERSONAL_NO_CASHIER">Personal (fără casier)</option>
+                            <option value="BANK_TRANSFER">Plătesc și anunț casierul</option>
+                            <option value="PERSONAL_NO_CASHIER">Uz personal (fără casier)</option>
+                            <option value="SKIP_EXTERNAL_FUND">
+                              Plătit din alt fond (nu intră la mine)
+                            </option>
                           </select>
                         </div>
 
-                        {isPersonal ? (
+                        {!needsCashier ? (
                           <div className="onboard-loc-note">
                             <Info
                               size={15}
@@ -465,17 +896,6 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                           </div>
                         ) : (
                           <div className="onboard-loc-body">
-                            {isSpecialNonPersonal ? (
-                              <div className="onboard-loc-note-inline">
-                                <Info
-                                  size={14}
-                                  color="var(--text-tertiary)"
-                                  style={{ marginTop: 2, flexShrink: 0 }}
-                                />
-                                <span>{ruleMeta.description}</span>
-                              </div>
-                            ) : null}
-
                             <div className="onboard-loc-grid">
                               <div className="field">
                                 <label className="field-label">Nume casier</label>
@@ -507,7 +927,11 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                               <span className="onboard-loc-addressing-label">
                                 Adresare în mesaj
                               </span>
-                              <div className="segmented" role="group" aria-label={`Adresare pentru ${loc.name}`}>
+                              <div
+                                className="segmented"
+                                role="group"
+                                aria-label={`Adresare pentru ${loc.name}`}
+                              >
                                 <button
                                   type="button"
                                   className={`segmented-btn ${draft.formality === 'tu' ? 'active' : ''}`}
@@ -520,11 +944,17 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                                   className={`segmented-btn ${
                                     draft.formality === 'dumneavoastra' ? 'active' : ''
                                   }`}
-                                  onClick={() => patchLocDraft(loc, { formality: 'dumneavoastra' })}
+                                  onClick={() =>
+                                    patchLocDraft(loc, { formality: 'dumneavoastra' })
+                                  }
                                 >
                                   Politețe (Bună ziua!)
                                 </button>
                               </div>
+                            </div>
+                            <div className="onboard-loc-hint">
+                              La fiecare plată vei putea alege din nou dacă trimiți sau nu mesajul
+                              către casier.
                             </div>
                           </div>
                         )}
@@ -718,9 +1148,21 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
 
               <div className="card card-padded" style={{ width: '100%', maxWidth: 460, marginTop: 10, textAlign: 'left' }}>
                 <div className="col" style={{ gap: 8, fontSize: 13 }}>
-                  <div className="row-between">
-                    <span style={{ color: 'var(--text-secondary)' }}>Portal configurat</span>
-                    <strong>muntenia.e-utilitati.ro</strong>
+                  <div className="row-between" style={{ gap: 12 }}>
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      {portalAccounts.length >= 2
+                        ? 'Conturi configurate'
+                        : portalAccounts.length === 1
+                          ? 'Cont configurat'
+                          : 'Portal configurat'}
+                    </span>
+                    <strong style={{ textAlign: 'right' }}>
+                      {portalAccounts.length >= 2
+                        ? `${portalAccounts.length} (${portalAccounts.map((a) => a.label).join(' · ')})`
+                        : portalAccounts.length === 1
+                          ? portalAccounts[0]!.label
+                          : 'muntenia.e-utilitati.ro'}
+                    </strong>
                   </div>
                   <div className="row-between">
                     <span style={{ color: 'var(--text-secondary)' }}>Biserici / locații</span>
@@ -732,6 +1174,18 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                   </div>
                 </div>
               </div>
+              {portalAccounts.length >= 2 ? (
+                <p
+                  style={{
+                    margin: '10px 0 0',
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    maxWidth: 460
+                  }}
+                >
+                  Poți schimba oricând între conturi din bara laterală din stânga.
+                </p>
+              ) : null}
             </div>
           ) : null}
 
@@ -759,6 +1213,19 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                 <ArrowLeft size={14} />
                 Înapoi
               </button>
+            ) : setupMode === 'dual' &&
+              accountStage === 'second' &&
+              (portalAccounts.length > 0 || portalConnected) ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setStepError(null);
+                  setStep(2);
+                }}
+              >
+                Continui doar cu 1 cont
+              </button>
             ) : (
               <button
                 type="button"
@@ -776,7 +1243,8 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
           <div className="row" style={{ gap: 8 }}>
             {step === 1 ? (
               <>
-                {portalConnected ? (
+                {(portalAccounts.length > 0 || portalConnected) &&
+                !(setupMode === 'dual' && accountStage === 'second') ? (
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -799,7 +1267,11 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                     </>
                   ) : (
                     <>
-                      Conectează și continuă
+                      {setupMode === 'dual' && accountStage === 'first'
+                        ? 'Conectează contul 1'
+                        : setupMode === 'dual' && accountStage === 'second'
+                          ? 'Conectează contul 2 și continuă'
+                          : 'Conectează și continuă'}
                       <ArrowRight size={14} />
                     </>
                   )}

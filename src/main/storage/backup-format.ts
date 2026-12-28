@@ -86,7 +86,9 @@ const SAFE_SETTINGS_KEYS = new Set<keyof AppSettings>([
   'advanceRequestTemplatePolite',
   'remoteManifestEnabled',
   'remoteManifestUrl',
-  'localProofRetentionDays'
+  'localProofRetentionDays',
+  'activePortalAccountId',
+  'sourceIbanByAccountId'
 ]);
 
 export interface EncryptedBackupEnvelopeV1 {
@@ -263,6 +265,13 @@ export function sanitizeBackupPayload(payload: BackupPayload): BackupPayload {
       mode: payload.mode,
       exportedAt: payload.exportedAt,
       settings: cleanSettings,
+      portalAccounts: Array.isArray(payload.portalAccounts)
+        ? payload.portalAccounts.map((a) => ({
+            id: String(a.id),
+            label: String(a.label),
+            kind: a.kind === 'personal' ? 'personal' : 'biserici'
+          }))
+        : undefined,
       locations: cleanLocations,
       transfers: cleanTransfers,
       documents: payload.documents.map((d) => ({ ...d })),
@@ -291,6 +300,12 @@ export function sanitizeBackupPayload(payload: BackupPayload): BackupPayload {
         : undefined,
       hiddenInvoices: Array.isArray(payload.hiddenInvoices)
         ? payload.hiddenInvoices.map((h) => scrubSecretsDeep({ ...h }))
+        : undefined,
+      advanceSources: Array.isArray(payload.advanceSources)
+        ? payload.advanceSources.map((s) => scrubSecretsDeep({ ...s }))
+        : undefined,
+      advanceAllocations: Array.isArray(payload.advanceAllocations)
+        ? payload.advanceAllocations.map((a) => scrubSecretsDeep({ ...a }))
         : undefined
     };
     return cleanV2;
@@ -464,6 +479,12 @@ export function decodeBackupEnvelope(raw: string, passphrase: string): BackupPay
     }
     if (payload.hiddenInvoices !== undefined && !Array.isArray(payload.hiddenInvoices)) {
       throw new Error('Secțiunea hiddenInvoices din backup-ul V2 este invalidă.');
+    }
+    if (payload.advanceSources !== undefined && !Array.isArray(payload.advanceSources)) {
+      throw new Error('Secțiunea advanceSources din backup-ul V2 este invalidă.');
+    }
+    if (payload.advanceAllocations !== undefined && !Array.isArray(payload.advanceAllocations)) {
+      throw new Error('Secțiunea advanceAllocations din backup-ul V2 este invalidă.');
     }
   }
 
