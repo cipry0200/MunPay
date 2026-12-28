@@ -633,6 +633,8 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
         const pages = context.pages();
         const page =
           pages.find((p) => !p.isClosed() && /^https?:/i.test(p.url())) ??
+          pages.find((p) => !p.isClosed() && p.url() === 'about:blank') ??
+          pages.find((p) => !p.isClosed() && !/^chrome:/i.test(p.url())) ??
           pages.find((p) => !p.isClosed()) ??
           (await context.newPage());
         return { browser, context, page };

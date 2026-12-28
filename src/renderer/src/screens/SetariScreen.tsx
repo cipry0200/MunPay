@@ -24,6 +24,7 @@ import { baniToDecimalDot, formatRon, parseRawDecimalToBani, baniToString } from
 import { formatRoPhone, isValidRoPhone } from '@shared/phone';
 import { renderTemplate } from '@shared/templates';
 import { GeorgeIdHelpDisclosure } from '../components/GeorgeIdHelpDisclosure';
+import { PortalLoginHelpDisclosure } from '../components/PortalLoginHelpDisclosure';
 import type {
   AppSettings,
   BrowserDiscoveryResult,
@@ -34,6 +35,7 @@ import type {
   PortalAccount,
   PortalAccountKind,
   SourceAccountInfo,
+  SyncProgressEvent,
   UpdateSettingsInput,
   WhatsAppMode,
   WhatsAppSessionStatus
@@ -62,6 +64,9 @@ interface SetariScreenProps {
   needsKeychainReauth: boolean;
   activePortalAccountId?: string | null;
   autoOpenAddPortalToken?: number;
+  initialShowAddPortal?: boolean;
+  onConsumeAutoOpenAddPortal?: () => void;
+  syncProgress?: SyncProgressEvent | null;
   theme: ThemeChoice;
   isDemoMode: boolean;
   onChangeTheme: (theme: ThemeChoice) => void;
@@ -71,7 +76,8 @@ interface SetariScreenProps {
     email: string;
     password?: string;
     kind: PortalAccountKind;
-  }) => Promise<void>;
+  }) => Promise<{ savedAccountId?: string; syncErrorRo?: string } | void>;
+  onConnectPortalAccount?: (portalAccountId: string) => Promise<void>;
   onReconnectPortalAccount?: (input: {
     portalAccountId: string;
     label: string;
@@ -108,10 +114,14 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
   needsKeychainReauth,
   activePortalAccountId = null,
   autoOpenAddPortalToken = 0,
+  initialShowAddPortal = false,
+  onConsumeAutoOpenAddPortal,
+  syncProgress = null,
   theme,
   isDemoMode,
   onChangeTheme,
   onSavePortalAccount,
+  onConnectPortalAccount,
   onReconnectPortalAccount,
   onDeletePortalAccount,
   onUpdateLocation,
@@ -125,14 +135,26 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
   onToggleDemoMode
 }) => {
   // Portal account form
-  const [showAddPortal, setShowAddPortal] = useState(false);
+  const [showAddPortal, setShowAddPortal] = useState(initialShowAddPortal);
   const [editingPortalId, setEditingPortalId] = useState<string | null>(null);
   const [portalLabel, setPortalLabel] = useState('');
   const [portalEmail, setPortalEmail] = useState('');
   const [portalPassword, setPortalPassword] = useState('');
-  const [portalKind, setPortalKind] = useState<PortalAccountKind>('biserici');
+  const [portalKind, setPortalKind] = useState<PortalAccountKind>(() =>
+    portalAccounts.some((a) => a.kind === 'biserici') ? 'personal' : 'biserici'
+  );
   const [portalBusy, setPortalBusy] = useState(false);
   const [portalError, setPortalError] = useState<string | null>(null);
+  const [connectingAccountId, setConnectingAccountId] = useState<string | null>(null);
+  const [connectErrorByAccountId, setConnectErrorByAccountId] = useState<
+    Record<string, string | null>
+  >({});
+
+  const defaultNewPortalKind: PortalAccountKind = portalAccounts.some(
+    (a) => a.kind === 'biserici'
+  )
+    ? 'personal'
+    : 'biserici';
 
   useEffect(() => {
     if (autoOpenAddPortalToken > 0) {
@@ -140,12 +162,14 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
       setPortalLabel('');
       setPortalEmail('');
       setPortalPassword('');
-      setPortalKind(
-        portalAccounts.some((a) => a.kind === 'biserici') ? 'personal' : 'biserici'
-      );
+      setPortalError(null);
+      setPortalKind(defaultNewPortalKind);
       setShowAddPortal(true);
+      onConsumeAutoOpenAddPortal?.();
     }
-  }, [autoOpenAddPortalToken, portalAccounts]);
+    // Only consume when the token increments; never reset drafts when portalAccounts refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpenAddPortalToken]);
 
   // Imported placeholder account reconnect state
   const placeholderAccounts = portalAccounts.filter(
@@ -307,14 +331,34 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
 
   async function handleSubmitPortalForm(e: React.FormEvent) {
     e.preventDefault();
-    if (!portalLabel.trim() || !portalEmail.trim()) return;
+    const trimmedLabel = portalLabel.trim();
+    const trimmedEmail = portalEmail.trim();
+    if (!trimmedLabel || !trimmedEmail) return;
+
+    const duplicate = portalAccounts.find(
+      (a) =>
+        a.id !== editingPortalId &&
+        a.email.trim().toLowerCase() === trimmedEmail.toLowerCase()
+    );
+    if (duplicate) {
+      setPortalError(
+        `Emailul „${trimmedEmail}” este deja configurat pentru contul „${duplicate.label}”.`
+      );
+      return;
+    }
+
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement) {
+      activeEl.blur();
+    }
+
     setPortalBusy(true);
     setPortalError(null);
     try {
-      await onSavePortalAccount({
+      const result = await onSavePortalAccount({
         id: editingPortalId ?? undefined,
-        label: portalLabel.trim(),
-        email: portalEmail.trim(),
+        label: trimmedLabel,
+        email: trimmedEmail,
         password: portalPassword || undefined,
         kind: portalKind
       });
@@ -323,12 +367,63 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
       setPortalLabel('');
       setPortalEmail('');
       setPortalPassword('');
+      setPortalError(null);
+      if (result && result.savedAccountId) {
+        setConnectErrorByAccountId((prev) => ({
+          ...prev,
+          [result.savedAccountId!]: result.syncErrorRo ?? null
+        }));
+      } else if (editingPortalId) {
+        setConnectErrorByAccountId((prev) => ({ ...prev, [editingPortalId]: null }));
+      }
     } catch (err) {
       setPortalError(splitFriendlyError(err, 'Nu am putut salva contul portal.').messageRo);
     } finally {
       setPortalBusy(false);
     }
   }
+
+  async function handleConnectExistingAccount(acc: PortalAccount) {
+    if (!onConnectPortalAccount) return;
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement) {
+      activeEl.blur();
+    }
+    setConnectingAccountId(acc.id);
+    setConnectErrorByAccountId((prev) => ({ ...prev, [acc.id]: null }));
+    try {
+      await onConnectPortalAccount(acc.id);
+      if (
+        showAddPortal &&
+        !editingPortalId &&
+        portalEmail.trim().toLowerCase() === acc.email.trim().toLowerCase()
+      ) {
+        setShowAddPortal(false);
+        setPortalLabel('');
+        setPortalEmail('');
+        setPortalPassword('');
+        setPortalError(null);
+      }
+    } catch (err) {
+      setConnectErrorByAccountId((prev) => ({
+        ...prev,
+        [acc.id]: splitFriendlyError(
+          err,
+          'Nu am putut finaliza conectarea la portal. Poți încerca din nou oricând.'
+        ).messageRo
+      }));
+    } finally {
+      setConnectingAccountId(null);
+    }
+  }
+
+  const editingAccount = editingPortalId
+    ? portalAccounts.find((a) => a.id === editingPortalId) ?? null
+    : null;
+  const portalWillSyncOnSubmit =
+    !editingAccount ||
+    Boolean(portalPassword) ||
+    editingAccount.email.trim().toLowerCase() !== portalEmail.trim().toLowerCase();
 
   async function handleSaveCeilings() {
     try {
@@ -425,7 +520,8 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                 setPortalLabel('');
                 setPortalEmail('');
                 setPortalPassword('');
-                setPortalKind('biserici');
+                setPortalError(null);
+                setPortalKind(defaultNewPortalKind);
                 setShowAddPortal(true);
               }}
             >
@@ -543,50 +639,124 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                 </div>
               </div>
             ) : (
-              portalAccounts.map((acc) => (
-                <div key={acc.id} className="settings-row">
-                  <div className="settings-row-info">
-                    <div className="row" style={{ gap: 8 }}>
-                      <span className="settings-row-title">{acc.label}</span>
-                      <span className="pill pill-neutral">
-                        {acc.kind === 'biserici' ? 'Biserici' : 'Personal'}
-                      </span>
-                      {acc.hasStoredPassword ? (
-                        <span className="pill pill-green">
-                          <Lock size={11} /> Parolă salvată
-                        </span>
-                      ) : (
-                        <span className="pill pill-amber">Necesită parolă</span>
-                      )}
+              portalAccounts.map((acc, idx) => {
+                const isUnsynced = acc.hasStoredPassword && !acc.lastSyncAt;
+                const isConnectingThis = connectingAccountId === acc.id;
+                const connectError = connectErrorByAccountId[acc.id];
+                return (
+                  <div
+                    key={acc.id}
+                    className="col"
+                    style={{
+                      borderBottom:
+                        idx < portalAccounts.length - 1
+                          ? '1px solid var(--border-hairline)'
+                          : 'none',
+                      gap: 0
+                    }}
+                  >
+                    <div className="settings-row" style={{ borderBottom: 'none' }}>
+                      <div className="settings-row-info">
+                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                          <span className="settings-row-title">{acc.label}</span>
+                          <span className="pill pill-neutral">
+                            {acc.kind === 'biserici' ? 'Biserici' : 'Personal'}
+                          </span>
+                          {acc.hasStoredPassword ? (
+                            <span className="pill pill-green">
+                              <Lock size={11} /> Parolă salvată
+                            </span>
+                          ) : (
+                            <span className="pill pill-amber">Necesită parolă</span>
+                          )}
+                          {isUnsynced ? (
+                            <span className="pill pill-amber">Neconectat încă</span>
+                          ) : null}
+                        </div>
+                        <div className="settings-row-desc">{acc.email}</div>
+                      </div>
+                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {isUnsynced && onConnectPortalAccount ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={isConnectingThis || portalBusy}
+                            onClick={() => void handleConnectExistingAccount(acc)}
+                          >
+                            <RefreshCw
+                              size={13}
+                              className={isConnectingThis ? 'spin' : undefined}
+                            />
+                            {isConnectingThis ? 'Se conectează…' : 'Conectează acum'}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={portalBusy || isConnectingThis}
+                          onClick={() => {
+                            setEditingPortalId(acc.id);
+                            setPortalLabel(acc.label);
+                            setPortalEmail(acc.email);
+                            setPortalPassword('');
+                            setPortalError(null);
+                            setPortalKind(acc.kind);
+                            setShowAddPortal(true);
+                          }}
+                        >
+                          Modifică
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Șterge cont"
+                          disabled={portalBusy || isConnectingThis}
+                          onClick={() => void onDeletePortalAccount(acc.id)}
+                        >
+                          <Trash2 size={15} color="var(--red)" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="settings-row-desc">{acc.email}</div>
+
+                    {isConnectingThis ? (
+                      <div style={{ padding: '0 20px 14px' }} className="col">
+                        <div className="callout callout-blue" role="status" aria-live="polite">
+                          <RefreshCw
+                            size={16}
+                            color="var(--accent)"
+                            className="spin"
+                            style={{ marginTop: 2, flexShrink: 0 }}
+                          />
+                          <div className="callout-body">
+                            <div className="callout-title">
+                              {syncProgress?.messageRo ||
+                                'Se deschide Chrome pentru conectare și sincronizare…'}
+                            </div>
+                            <div className="callout-text">
+                              Așteaptă bifa verde de securitate, lasă bifat «Păstrează-mă
+                              conectat» și apasă «Intră în cont».
+                            </div>
+                          </div>
+                        </div>
+                        <PortalLoginHelpDisclosure defaultOpen />
+                      </div>
+                    ) : null}
+
+                    {connectError && !isConnectingThis ? (
+                      <div
+                        style={{
+                          padding: '0 20px 14px',
+                          fontSize: 12.5,
+                          color: 'var(--red)',
+                          lineHeight: 1.45
+                        }}
+                      >
+                        {connectError}
+                      </div>
+                    ) : null}
                   </div>
-                  <div className="row" style={{ gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        setEditingPortalId(acc.id);
-                        setPortalLabel(acc.label);
-                        setPortalEmail(acc.email);
-                        setPortalPassword('');
-                        setPortalKind(acc.kind);
-                        setShowAddPortal(true);
-                      }}
-                    >
-                      Modifică
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label="Șterge cont"
-                      onClick={() => void onDeletePortalAccount(acc.id)}
-                    >
-                      <Trash2 size={15} color="var(--red)" />
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
 
             {showAddPortal ? (
@@ -607,7 +777,10 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                       className="input"
                       value={portalLabel}
                       onChange={(e) => setPortalLabel(e.target.value)}
-                      placeholder="Ex: Biserici District"
+                      placeholder={
+                        portalKind === 'personal' ? 'Ex: Casa Parohială' : 'Ex: Biserici District'
+                      }
+                      disabled={portalBusy}
                       required
                     />
                   </div>
@@ -617,6 +790,7 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                       className="select"
                       value={portalKind}
                       onChange={(e) => setPortalKind(e.target.value as PortalAccountKind)}
+                      disabled={portalBusy}
                     >
                       <option value="biserici">Biserici / District</option>
                       <option value="personal">Personal</option>
@@ -631,6 +805,7 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                       className="input"
                       value={portalEmail}
                       onChange={(e) => setPortalEmail(e.target.value)}
+                      disabled={portalBusy}
                       required
                     />
                   </div>
@@ -645,23 +820,72 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                       className="input"
                       value={portalPassword}
                       onChange={(e) => setPortalPassword(e.target.value)}
+                      disabled={portalBusy}
                       required={!editingPortalId}
                     />
                   </div>
                 </div>
+                {portalWillSyncOnSubmit ? (
+                  <PortalLoginHelpDisclosure
+                    key={portalBusy ? 'portal-guide-busy' : 'portal-guide-idle'}
+                    defaultOpen={portalBusy}
+                  />
+                ) : null}
+                {portalBusy ? (
+                  <div className="callout callout-blue" role="status" aria-live="polite">
+                    <RefreshCw
+                      size={16}
+                      color="var(--accent)"
+                      className="spin"
+                      style={{ marginTop: 2, flexShrink: 0 }}
+                    />
+                    <div className="callout-body">
+                      <div className="callout-title">
+                        {syncProgress?.messageRo ||
+                          'Se conectează la muntenia.e-utilitati.ro și se citesc locațiile…'}
+                        {syncProgress?.total && syncProgress.total > 0 && syncProgress.current ? (
+                          <span className="num" style={{ marginLeft: 6, fontWeight: 500 }}>
+                            ({syncProgress.current}/{syncProgress.total})
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="callout-text">
+                        S-a deschis fereastra Chrome cu datele precompletate: așteaptă bifa verde
+                        de securitate, lasă bifat «Păstrează-mă conectat» și apasă «Intră în
+                        cont».
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
                 {portalError ? (
-                  <div style={{ fontSize: 12.5, color: 'var(--red)' }}>{portalError}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--red)', lineHeight: 1.45 }}>
+                    {portalError}
+                  </div>
                 ) : null}
                 <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
-                    onClick={() => setShowAddPortal(false)}
+                    disabled={portalBusy}
+                    onClick={() => {
+                      setShowAddPortal(false);
+                      setEditingPortalId(null);
+                      setPortalLabel('');
+                      setPortalEmail('');
+                      setPortalPassword('');
+                      setPortalError(null);
+                    }}
                   >
                     Anulează
                   </button>
                   <button type="submit" className="btn btn-primary btn-sm" disabled={portalBusy}>
-                    {portalBusy ? 'Se salvează…' : 'Salvează contul'}
+                    {portalBusy
+                      ? portalWillSyncOnSubmit
+                        ? 'Se conectează…'
+                        : 'Se salvează…'
+                      : portalWillSyncOnSubmit
+                        ? 'Conectează și sincronizează'
+                        : 'Salvează modificările'}
                   </button>
                 </div>
               </form>

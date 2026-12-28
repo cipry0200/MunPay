@@ -656,58 +656,120 @@ export const App: React.FC = () => {
 
   // ==================== ACTIONS ====================
 
-  const handleSync = useCallback(async () => {
-    setSyncing(true);
-    setSyncProgress({
-      portalAccountId: 'all',
-      stage: 'auth',
-      messageRo: 'Se verifică facturile pe muntenia.e-utilitati.ro…'
-    });
-    try {
+  const activePortalAccount = useMemo(() => {
+    if (!activePortalAccountId) return null;
+    return snapshot.portalAccounts.find((a) => a.id === activePortalAccountId) ?? null;
+  }, [snapshot.portalAccounts, activePortalAccountId]);
+
+  const handleSync = useCallback(
+    async (overridePortalAccountId?: string) => {
+      const targetAccountId = overridePortalAccountId ?? activePortalAccountId ?? undefined;
+      setSyncing(true);
+      setSyncProgress({
+        portalAccountId: targetAccountId ?? 'all',
+        stage: 'auth',
+        messageRo: 'Se verifică facturile pe muntenia.e-utilitati.ro…'
+      });
+      try {
+        if (isDemoMode) {
+          await new Promise((r) => window.setTimeout(r, 700));
+          setDemoBundle((prev) => ({
+            ...prev,
+            snapshot: {
+              ...prev.snapshot,
+              lastLocalSyncAt: new Date().toISOString(),
+              postRestoreSyncRequired: false,
+              postRestoreSyncReasonRo: null
+            },
+            settings: {
+              ...prev.settings,
+              postRestoreSyncRequired: false,
+              postRestoreSyncReasonRo: null
+            }
+          }));
+          showToast('Lista de facturi demonstrative a fost actualizată.');
+          return;
+        }
+        const nextSnap = await window.api.syncInvoices(targetAccountId);
+        setRealSnapshot(nextSnap);
+        showToast('Facturile au fost actualizate.');
+      } catch (err) {
+        const friendly = splitFriendlyError(
+          err,
+          'Nu am putut actualiza facturile. Verifică conexiunea la internet și datele portalului.'
+        );
+        setAssistedSheet({
+          kind: 'error',
+          titleRo: 'Actualizarea facturilor nu a reușit',
+          messageRo: friendly.messageRo,
+          technical: friendly.technical,
+          isPostPayment: false,
+          retryLabel: 'Încearcă din nou',
+          retryAction: () => {
+            setAssistedSheet(null);
+            void handleSync(targetAccountId);
+          }
+        });
+      } finally {
+        setSyncing(false);
+        setSyncProgress(null);
+      }
+    },
+    [activePortalAccountId, isDemoMode, showToast]
+  );
+
+  const handleConnectPortalAccount = useCallback(
+    async (portalAccountId: string) => {
       if (isDemoMode) {
-        await new Promise((r) => window.setTimeout(r, 700));
+        const now = new Date().toISOString();
         setDemoBundle((prev) => ({
           ...prev,
+          settings: { ...prev.settings, activePortalAccountId: portalAccountId },
           snapshot: {
             ...prev.snapshot,
-            lastLocalSyncAt: new Date().toISOString(),
-            postRestoreSyncRequired: false,
-            postRestoreSyncReasonRo: null
-          },
-          settings: {
-            ...prev.settings,
-            postRestoreSyncRequired: false,
-            postRestoreSyncReasonRo: null
+            portalAccounts: prev.snapshot.portalAccounts.map((a) =>
+              a.id === portalAccountId ? { ...a, lastSyncAt: now, lastAnafSyncAt: now } : a
+            )
           }
         }));
-        showToast('Lista de facturi demonstrative a fost actualizată.');
+        showToast('Cont conectat și sincronizat (mod demonstrativ).');
         return;
       }
-      const nextSnap = await window.api.syncInvoices(activePortalAccountId ?? undefined);
-      setRealSnapshot(nextSnap);
-      showToast('Facturile au fost actualizate.');
-    } catch (err) {
-      const friendly = splitFriendlyError(
-        err,
-        'Nu am putut actualiza facturile. Verifică conexiunea la internet și datele portalului.'
-      );
-      setAssistedSheet({
-        kind: 'error',
-        titleRo: 'Actualizarea facturilor nu a reușit',
-        messageRo: friendly.messageRo,
-        technical: friendly.technical,
-        isPostPayment: false,
-        retryLabel: 'Încearcă din nou',
-        retryAction: () => {
-          setAssistedSheet(null);
-          void handleSync();
-        }
+
+      const acc = realSnapshotRef.current.portalAccounts.find((a) => a.id === portalAccountId);
+      setRealSettings((prev) => ({ ...prev, activePortalAccountId: portalAccountId }));
+      setSyncing(true);
+      setSyncProgress({
+        portalAccountId,
+        stage: 'auth',
+        messageRo: 'Se deschide Chrome pentru conectarea la muntenia.e-utilitati.ro…'
       });
-    } finally {
-      setSyncing(false);
-      setSyncProgress(null);
-    }
-  }, [isDemoMode, showToast]);
+      try {
+        await window.api
+          .updateSettings({ activePortalAccountId: portalAccountId })
+          .then((cfg) => setRealSettings(cfg))
+          .catch(() => undefined);
+        const nextSnap = await window.api.syncInvoices(portalAccountId);
+        setRealSnapshot(nextSnap);
+        showToast(
+          acc
+            ? `Contul „${acc.label}” a fost conectat și sincronizat.`
+            : 'Contul a fost conectat și sincronizat.'
+        );
+      } catch (err) {
+        await refreshRealState();
+        const friendly = splitFriendlyError(
+          err,
+          'Nu am putut finaliza conectarea la portal. Poți încerca din nou oricând.'
+        );
+        throw new Error(friendly.messageRo);
+      } finally {
+        setSyncing(false);
+        setSyncProgress(null);
+      }
+    },
+    [isDemoMode, refreshRealState, showToast]
+  );
 
   const handleSavePortalAccount = useCallback(
     async (input: {
@@ -718,19 +780,36 @@ export const App: React.FC = () => {
       kind: PortalAccountKind;
     }) => {
       if (isDemoMode) {
+        const normalizedEmail = input.email.trim().toLowerCase();
+        const duplicate = demoBundle.snapshot.portalAccounts.find(
+          (a) => a.id !== input.id && a.email.trim().toLowerCase() === normalizedEmail
+        );
+        if (duplicate) {
+          throw new Error(
+            `Emailul „${input.email.trim()}” este deja configurat pentru contul „${duplicate.label}”.`
+          );
+        }
         const now = new Date().toISOString();
+        const newId = `demo-acc-${Date.now()}`;
         setDemoBundle((prev) => {
           const exists = prev.snapshot.portalAccounts.some((a) => a.id === input.id);
           const nextAccounts = exists
             ? prev.snapshot.portalAccounts.map((a) =>
                 a.id === input.id
-                  ? { ...a, label: input.label, email: input.email, kind: input.kind, updatedAt: now }
+                  ? {
+                      ...a,
+                      label: input.label,
+                      email: input.email,
+                      kind: input.kind,
+                      hasStoredPassword: Boolean(input.password) || a.hasStoredPassword,
+                      updatedAt: now
+                    }
                   : a
               )
             : [
                 ...prev.snapshot.portalAccounts,
                 {
-                  id: `demo-acc-${Date.now()}`,
+                  id: newId,
                   label: input.label,
                   email: input.email,
                   kind: input.kind,
@@ -743,37 +822,106 @@ export const App: React.FC = () => {
               ];
           return {
             ...prev,
+            settings: exists
+              ? prev.settings
+              : { ...prev.settings, activePortalAccountId: newId },
             snapshot: { ...prev.snapshot, portalAccounts: nextAccounts }
           };
         });
         showToast('Cont portal salvat (mod demonstrativ).');
         return;
       }
-      await window.api.savePortalAccount(input);
-      await refreshRealState();
-      showToast('Contul e-utilitati a fost salvat criptat.');
+
+      const prevAccount = input.id
+        ? realSnapshotRef.current.portalAccounts.find((a) => a.id === input.id)
+        : undefined;
+      const isNew = !prevAccount;
+      const emailChanged = Boolean(
+        prevAccount && prevAccount.email.trim().toLowerCase() !== input.email.trim().toLowerCase()
+      );
+      const shouldSyncNow = isNew || emailChanged || Boolean(input.password);
+
+      const saved = await window.api.savePortalAccount(input);
+
+      if (isNew) {
+        setRealSettings((prev) => ({ ...prev, activePortalAccountId: saved.id }));
+        await window.api
+          .updateSettings({ activePortalAccountId: saved.id })
+          .then((cfg) => setRealSettings(cfg))
+          .catch(() => undefined);
+      }
+
+      if (!shouldSyncNow) {
+        await refreshRealState();
+        showToast('Modificările contului au fost salvate.');
+        return;
+      }
+
+      setSyncing(true);
+      setSyncProgress({
+        portalAccountId: saved.id,
+        stage: 'auth',
+        messageRo: 'Se salvează contul criptat și se deschide Chrome…'
+      });
+      try {
+        const nextSnap = await window.api.syncInvoices(saved.id);
+        setRealSnapshot(nextSnap);
+        showToast(`Contul „${saved.label}” a fost conectat și sincronizat.`);
+      } catch (err) {
+        await refreshRealState();
+        const friendly = splitFriendlyError(
+          err,
+          'Conectarea la portal nu s-a finalizat.'
+        );
+        return {
+          savedAccountId: saved.id,
+          syncErrorRo: `Contul „${saved.label}” a fost salvat criptat, dar conectarea nu a reușit acum: ${friendly.messageRo} Apasă „Conectează acum” pentru a încerca din nou, fără să reintroduci parola.`
+        };
+      } finally {
+        setSyncing(false);
+        setSyncProgress(null);
+      }
     },
-    [isDemoMode, refreshRealState, showToast]
+    [demoBundle.snapshot.portalAccounts, isDemoMode, refreshRealState, showToast]
   );
 
   const handleDeletePortalAccount = useCallback(
     async (portalAccountId: string) => {
       if (isDemoMode) {
-        setDemoBundle((prev) => ({
-          ...prev,
-          snapshot: {
-            ...prev.snapshot,
-            portalAccounts: prev.snapshot.portalAccounts.filter((a) => a.id !== portalAccountId)
-          }
-        }));
+        setDemoBundle((prev) => {
+          const remaining = prev.snapshot.portalAccounts.filter((a) => a.id !== portalAccountId);
+          const nextActiveId =
+            prev.settings.activePortalAccountId === portalAccountId
+              ? (remaining.find((a) => a.kind === 'biserici')?.id ?? remaining[0]?.id ?? null)
+              : prev.settings.activePortalAccountId;
+          return {
+            ...prev,
+            settings: { ...prev.settings, activePortalAccountId: nextActiveId },
+            snapshot: { ...prev.snapshot, portalAccounts: remaining }
+          };
+        });
         showToast('Cont șters din modul demonstrativ.', 'info');
         return;
       }
+      const wasActive =
+        activePortalAccountId === portalAccountId ||
+        realSettingsRef.current.activePortalAccountId === portalAccountId;
       await window.api.deletePortalAccount(portalAccountId);
+      if (wasActive) {
+        const remaining = realSnapshotRef.current.portalAccounts.filter(
+          (a) => a.id !== portalAccountId
+        );
+        const nextActiveId =
+          remaining.find((a) => a.kind === 'biserici')?.id ?? remaining[0]?.id ?? null;
+        await window.api
+          .updateSettings({ activePortalAccountId: nextActiveId })
+          .then((cfg) => setRealSettings(cfg))
+          .catch(() => undefined);
+      }
       await refreshRealState();
       showToast('Contul a fost eliminat.', 'info');
     },
-    [isDemoMode, refreshRealState, showToast]
+    [activePortalAccountId, isDemoMode, refreshRealState, showToast]
   );
 
   const handleUpdateLocation = useCallback(
@@ -3216,6 +3364,11 @@ export const App: React.FC = () => {
             syncProgress={syncProgress}
             busyTransferId={busyTransferId}
             isDemoMode={isDemoMode}
+            needsInitialSync={Boolean(
+              activePortalAccount &&
+                activePortalAccount.hasStoredPassword &&
+                !activePortalAccount.lastSyncAt
+            )}
             onSync={handleSync}
             onStartPaySelected={(ids) => void handleStartPaySelected(ids)}
             onOpenManualAttach={handleOpenManualAttach}
@@ -3317,10 +3470,13 @@ export const App: React.FC = () => {
             needsKeychainReauth={snapshot.needsKeychainReauth}
             activePortalAccountId={activePortalAccountId}
             autoOpenAddPortalToken={autoOpenAddPortalToken}
+            onConsumeAutoOpenAddPortal={() => setAutoOpenAddPortalToken(0)}
+            syncProgress={syncProgress}
             theme={theme}
             isDemoMode={isDemoMode}
             onChangeTheme={setTheme}
             onSavePortalAccount={handleSavePortalAccount}
+            onConnectPortalAccount={handleConnectPortalAccount}
             onReconnectPortalAccount={handleReconnectPortalAccount}
             onDeletePortalAccount={handleDeletePortalAccount}
             onUpdateLocation={handleUpdateLocation}

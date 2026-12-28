@@ -186,6 +186,7 @@ interface FacturiScreenProps {
   syncProgress: SyncProgressEvent | null;
   busyTransferId: string | null;
   isDemoMode: boolean;
+  needsInitialSync?: boolean;
   onSync: () => Promise<void>;
   onStartPaySelected: (invoiceIds: string[]) => void;
   onOpenManualAttach: (invoice: InvoiceRecord) => void;
@@ -244,6 +245,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   syncProgress,
   busyTransferId,
   isDemoMode,
+  needsInitialSync = false,
   onSync,
   onStartPaySelected,
   onOpenManualAttach,
@@ -1810,6 +1812,34 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               </button>
               <button type="button" className="btn btn-secondary" onClick={onEnterDemoMode}>
                 <Sparkles size={14} /> Mod demonstrativ
+              </button>
+            </div>
+          </div>
+        ) : needsInitialSync &&
+          snapshot.locations.length === 0 &&
+          snapshot.invoices.length === 0 &&
+          !isDemoMode ? (
+          <div className="card empty-state">
+            <div className="empty-icon">
+              <RefreshCw size={24} color="var(--accent)" />
+            </div>
+            <h2 className="empty-title">Cont salvat, dar neconectat încă</h2>
+            <p className="empty-desc">
+              Parola este deja salvată criptat local. Apasă mai jos pentru a deschide Chrome,
+              a te conecta la muntenia.e-utilitati.ro și a încărca facturile acestui cont.
+            </p>
+            <div className="row" style={{ marginTop: 6, gap: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={syncing}
+                onClick={() => void onSync()}
+              >
+                <RefreshCw size={15} className={syncing ? 'spin' : undefined} />
+                {syncing ? 'Se conectează…' : 'Conectează și sincronizează acum'}
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={onGoToSettings}>
+                Deschide Setări
               </button>
             </div>
           </div>

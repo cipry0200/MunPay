@@ -551,7 +551,10 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
         password,
         emitProgress
           ? (event) => {
-              deps.getMainWindow()?.webContents.send(IPC_CHANNELS.eventSyncProgress, event);
+              const win = deps.getMainWindow();
+              if (win && !(typeof win.isDestroyed === 'function' && win.isDestroyed())) {
+                win.webContents.send(IPC_CHANNELS.eventSyncProgress, event);
+              }
             }
           : undefined,
         allowInteractiveLogin ? undefined : { allowInteractiveLogin: false }
@@ -596,6 +599,9 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       });
       deps.ledger.replaceInvoicesForAccount(account.id, ruleAppliedInvoices);
       syncedAccountCount++;
+      if (accounts.length > 1) {
+        sendDashboardUpdated(buildDashboardSnapshot(deps));
+      }
     }
 
     if (!portalAccountId && syncedAccountCount === accounts.length && accounts.length > 0) {
@@ -700,14 +706,42 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     if (!input.password && !existing) {
       throw new Error('Introduceți parola contului e-utilitati.');
     }
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const duplicate = deps.ledger
+      .listPortalAccounts()
+      .find((a) => a.id !== id && a.email.trim().toLowerCase() === normalizedEmail);
+    if (duplicate) {
+      throw new Error(
+        `Emailul „${input.email.trim()}” este deja configurat pentru contul „${duplicate.label}”.`
+      );
+    }
+    const isNew = !existing;
+    const emailChanged = Boolean(
+      existing && existing.email.trim().toLowerCase() !== normalizedEmail
+    );
     const saved = deps.ledger.upsertPortalAccount({
       id,
       label: input.label,
       email: input.email,
       kind: input.kind
     });
-    if (input.password) {
-      deps.vault.setPortalPassword(id, input.password);
+    try {
+      if (emailChanged) {
+        deps.vault.deletePortalCookies?.(id);
+      }
+      if (input.password) {
+        deps.vault.setPortalPassword(id, input.password);
+        deps.redactor.registerSensitiveValue?.(input.password, 'secret');
+      }
+    } catch (err) {
+      if (isNew) {
+        try {
+          deps.ledger.deletePortalAccount(id);
+        } catch {
+          // Best-effort cleanup so no passwordless orphan row remains
+        }
+      }
+      throw err;
     }
     return hydrateAccount(saved, deps.vault);
   });

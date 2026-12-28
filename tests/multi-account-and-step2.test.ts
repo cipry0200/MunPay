@@ -29,9 +29,19 @@ import type {
   IWhatsAppMessenger
 } from '../src/main/interfaces';
 import { Sidebar } from '../src/renderer/src/components/Sidebar';
+import { FacturiScreen } from '../src/renderer/src/screens/FacturiScreen';
 import { OnboardingSheet } from '../src/renderer/src/screens/OnboardingSheet';
+import { SetariScreen } from '../src/renderer/src/screens/SetariScreen';
+import { registerIpcHandlers } from '../src/main/ipc/handlers';
+import { IPC_CHANNELS } from '../src/shared/ipc-contracts';
 import { MUNTENIA_CONFERENCE_IBAN } from '../src/shared/iban';
-import type { AppSettings, ChurchLocation, InvoiceRecord, PortalAccount } from '../src/shared/types';
+import type {
+  AppSettings,
+  ChurchLocation,
+  DashboardSnapshot,
+  InvoiceRecord,
+  PortalAccount
+} from '../src/shared/types';
 
 const tempDirs: string[] = [];
 
@@ -630,5 +640,259 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
     expect(html).toContain('Personal / Casă Parohială');
     expect(html.match(/Nume casier/g)?.length).toBe(1);
     expect(html).not.toContain('Hidden Personal Cashier');
+  });
+});
+
+describe('IPC portalSaveAccount hardening & SetariScreen / FacturiScreen unsynced account UX', () => {
+  function createPortalSaveHarness() {
+    const dir = makeTempDir('ipc-portal');
+    const ledger = new LedgerStore(join(dir, 'ledger.sqlite'));
+    ledger.open();
+    const passwords = new Map<string, string>();
+    const cookies = new Map<string, string>();
+    const deletedCookieIds: string[] = [];
+    const registeredSecrets: string[] = [];
+    let throwOnSetPassword = false;
+
+    const handlers = new Map<string, (event: unknown, arg: unknown) => Promise<unknown>>();
+    const unregister = registerIpcHandlers({
+      ipcMain: {
+        handle: (channel, listener) => {
+          handlers.set(channel, listener as (event: unknown, arg: unknown) => Promise<unknown>);
+        },
+        removeHandler: (channel) => {
+          handlers.delete(channel);
+        }
+      },
+      getMainWindow: () => null,
+      appVersion: '0.4.2',
+      ledger,
+      vault: {
+        initAfterAppReady: () => {},
+        isAvailable: () => true,
+        needsReauth: () => false,
+        setPortalPassword: (id, pw) => {
+          if (throwOnSetPassword) throw new Error('Keychain locked');
+          passwords.set(id, pw);
+        },
+        getPortalPassword: (id) => passwords.get(id) ?? null,
+        hasPortalPassword: (id) => passwords.has(id),
+        deletePortalPassword: (id) => {
+          passwords.delete(id);
+          cookies.delete(id);
+        },
+        deletePortalCookies: (id) => {
+          deletedCookieIds.push(id);
+          cookies.delete(id);
+        },
+        setGeorgeUserId: () => {},
+        getGeorgeUserId: () => null,
+        hasGeorgeUserId: () => false,
+        clearGeorgeUserId: () => {}
+      },
+      backupCrypto: {} as never,
+      browserSupervisor: { discoverBrowser: () => ({ found: false }) } as never,
+      selectorManifest: {
+        getSourceInfo: () => ({ version: '1.0.0', source: 'bundled' }),
+        getManifest: () => ({ george: { phase0Pending: false } })
+      } as never,
+      portalAdapter: {} as never,
+      georgeAdapter: {} as never,
+      manualAttachAdapter: {} as never,
+      whatsappMessenger: {} as never,
+      orchestrator: { isRunning: () => false } as never,
+      redactor: {
+        record: () => {},
+        redactString: (s: string) => s,
+        buildReport: () => ({ redactedText: '' }),
+        registerSensitiveValue: (value: string | null | undefined, kind?: 'secret' | 'name') => {
+          if (kind === 'secret' && value) registeredSecrets.push(value);
+        }
+      } as never,
+      osActions: {} as never,
+      onCloseGuardResponse: () => {}
+    });
+
+    const invoke = async <T,>(channel: string, arg: unknown): Promise<T> => {
+      const fn = handlers.get(channel);
+      if (!fn) throw new Error(`Missing handler for ${channel}`);
+      return (await fn({}, arg)) as T;
+    };
+
+    return {
+      ledger,
+      passwords,
+      cookies,
+      deletedCookieIds,
+      registeredSecrets,
+      setThrowOnSetPassword: (v: boolean) => {
+        throwOnSetPassword = v;
+      },
+      invoke,
+      cleanup: () => {
+        unregister();
+        ledger.close();
+      }
+    };
+  }
+
+  it('rejects duplicate emails, clears stale cookies on email change, registers secret, and rolls back orphan rows on vault failure', async () => {
+    const h = createPortalSaveHarness();
+    try {
+      const first = await h.invoke<PortalAccount>(IPC_CHANNELS.portalSaveAccount, {
+        label: 'District Nord',
+        email: 'district@exemplu.ro',
+        password: 'synth-password-1',
+        kind: 'biserici'
+      });
+      expect(h.passwords.get(first.id)).toBe('synth-password-1');
+      expect(h.registeredSecrets).toContain('synth-password-1');
+      h.cookies.set(first.id, 'session=old-cookie');
+
+      // Case-insensitive duplicate email rejected for another account
+      await expect(
+        h.invoke(IPC_CHANNELS.portalSaveAccount, {
+          label: 'Duplicat',
+          email: 'DISTRICT@exemplu.ro',
+          password: 'synth-password-2',
+          kind: 'personal'
+        })
+      ).rejects.toThrow(/deja configurat/i);
+
+      // Editing label/kind without changing email keeps existing cookies
+      await h.invoke(IPC_CHANNELS.portalSaveAccount, {
+        id: first.id,
+        label: 'District Nord Actualizat',
+        email: 'district@exemplu.ro',
+        kind: 'biserici'
+      });
+      expect(h.deletedCookieIds).toHaveLength(0);
+      expect(h.cookies.get(first.id)).toBe('session=old-cookie');
+
+      // Editing email clears stale cookies
+      await h.invoke(IPC_CHANNELS.portalSaveAccount, {
+        id: first.id,
+        label: 'District Nord Nou',
+        email: 'district-nou@exemplu.ro',
+        kind: 'biserici'
+      });
+      expect(h.deletedCookieIds).toEqual([first.id]);
+      expect(h.cookies.has(first.id)).toBe(false);
+
+      // Vault failure while creating a NEW account cleans up the newly created ledger row
+      h.setThrowOnSetPassword(true);
+      await expect(
+        h.invoke(IPC_CHANNELS.portalSaveAccount, {
+          label: 'Cont Orfan',
+          email: 'orfan@exemplu.ro',
+          password: 'synth-password-3',
+          kind: 'personal'
+        })
+      ).rejects.toThrow(/Keychain locked/);
+      expect(h.ledger.listPortalAccounts()).toHaveLength(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('renders SetariScreen unsynced account CTA, add-form PortalLoginHelpDisclosure, and FacturiScreen initial-sync empty state', () => {
+    const unsyncedPersonal: PortalAccount = {
+      ...SYNTH_PERSONAL_ACCOUNT,
+      lastSyncAt: null,
+      lastAnafSyncAt: null
+    };
+    const baseSettings = {
+      defaultSourceIban: '',
+      defaultSourceLabel: '',
+      allowedConferenceIbans: [MUNTENIA_CONFERENCE_IBAN],
+      amountWarningBani: '50000',
+      amountHardBlockBani: '1500000',
+      whatsappMode: 'wa_me_manual',
+      whatsappAutoSendTosAccepted: false,
+      customBrowserPath: '',
+      remoteManifestEnabled: false,
+      remoteManifestUrl: '',
+      proofTemplateTu: '',
+      proofTemplatePolite: '',
+      reimbursementTemplateTu: '',
+      reimbursementTemplatePolite: '',
+      hasStoredGeorgeUserId: false,
+      hasCompletedOnboarding: true,
+      manifestVersion: '1.0.0',
+      manifestGeorgeReady: true,
+      localProofRetentionDays: 30
+    } as AppSettings;
+
+    const setariHtml = renderToStaticMarkup(
+      React.createElement(SetariScreen, {
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT, unsyncedPersonal],
+        locations: [],
+        settings: baseSettings,
+        sourceAccounts: [],
+        browserStatus: null,
+        whatsappStatus: null,
+        needsKeychainReauth: false,
+        initialShowAddPortal: true,
+        theme: 'system',
+        isDemoMode: false,
+        onChangeTheme: () => {},
+        onSavePortalAccount: async () => {},
+        onConnectPortalAccount: async () => {},
+        onDeletePortalAccount: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveGeorgeUserId: async () => {},
+        onDiscoverSourceAccounts: async () => {},
+        onUpdateSettings: async () => {},
+        onCheckBrowser: async () => {},
+        onCheckWhatsApp: async () => {},
+        onOpenBackupModal: () => {},
+        onCopyDiagnostics: async () => {},
+        onToggleDemoMode: () => {}
+      })
+    );
+    expect(setariHtml).toContain('Neconectat încă');
+    expect(setariHtml).toContain('Conectează acum');
+    expect(setariHtml).toContain('Conectează și sincronizează');
+    expect(setariHtml).toContain('Cum decurge prima conectare la e-utilități?');
+    expect(setariHtml).toContain('Ex: Casa Parohială');
+
+    const facturiSnapshot: DashboardSnapshot = {
+      portalAccounts: [SYNTH_CHURCH_ACCOUNT, unsyncedPersonal],
+      locations: [],
+      invoices: [],
+      attentionItems: [],
+      totalPayableBani: '0',
+      totalDashboardBalanceBani: '0',
+      allBalancesReconciled: true,
+      truncatedLocationIds: [],
+      lastAnafSyncAt: null,
+      lastLocalSyncAt: null,
+      needsKeychainReauth: false,
+      hasCompletedOnboarding: true
+    };
+    const facturiHtml = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        snapshot: facturiSnapshot,
+        syncing: false,
+        syncProgress: null,
+        busyTransferId: null,
+        isDemoMode: false,
+        needsInitialSync: true,
+        onSync: async () => {},
+        onStartPaySelected: () => {},
+        onOpenManualAttach: () => {},
+        onOpenPortalAlreadyPaidCashierOnly: () => {},
+        onLoadInvoiceLines: async () => [],
+        onAutoReconcile: () => {},
+        onResumePartial: () => {},
+        onManualResolve: async () => {},
+        onPickProofFile: async () => null,
+        onGoToSettings: () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+    expect(facturiHtml).toContain('Cont salvat, dar neconectat încă');
+    expect(facturiHtml).toContain('Conectează și sincronizează acum');
+    expect(facturiHtml).not.toContain('Nu ai facturi neachitate de plată');
   });
 });

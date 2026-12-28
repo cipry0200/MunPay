@@ -188,6 +188,14 @@ function isAuthExpiredBinaryResponse(resp: PortalBinaryResponse): boolean {
 
 const MAX_PORTAL_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_CLEAN_LOGIN_READY_TIMEOUT_MS = 10_000;
+const DEFAULT_TURNSTILE_SETTLE_WAIT_MS = 800;
+
+function isRecoverableNavigationError(err: unknown): boolean {
+  if (isTransientNavigationError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /(page is navigating|interrupted by another navigation|err_aborted)/i.test(msg);
+}
 
 function isNetworkFailureError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -259,7 +267,7 @@ export async function injectPortalLoginBanner(
       const bannerText = document.createElement('div');
       bannerText.style.cssText = 'flex:1;min-width:0;';
       bannerText.innerHTML =
-        '<strong>1.</strong> Confirmă bifa verde &nbsp;·&nbsp; ' +
+        '<strong>1.</strong> Așteaptă bifa verde (verificarea de securitate) &nbsp;·&nbsp; ' +
         '<strong>2.</strong> Lasă bifat <strong>„Păstrează-mă conectat”</strong> (bifat automat) &nbsp;·&nbsp; ' +
         '<strong>3.</strong> Apasă <strong>„Intră în cont”</strong>';
 
@@ -604,7 +612,9 @@ export interface MunteniaEUtilitatiAdapterOptions {
   manifestService: ISelectorManifestService;
   baseUrl?: string;
   turnstileTimeoutMs?: number;
+  turnstileSettleWaitMs?: number;
   cleanLoginSilentWaitMs?: number;
+  cleanLoginReadyTimeoutMs?: number;
   cleanLoginPollIntervalMs?: number;
   cleanLoginTimeoutMs?: number;
   httpTimeoutMs?: number;
@@ -630,7 +640,9 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
   private readonly baseUrl: string;
   private readonly baseHostname: string;
   private readonly turnstileTimeoutMs: number;
+  private readonly turnstileSettleWaitMs: number;
   private readonly cleanLoginSilentWaitMs: number;
+  private readonly cleanLoginReadyTimeoutMs: number;
   private readonly cleanLoginPollIntervalMs: number;
   private readonly cleanLoginTimeoutMs: number;
   private readonly httpTimeoutMs: number;
@@ -657,6 +669,10 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     this.baseHostname = new URL(this.baseUrl).hostname.toLowerCase();
     this.turnstileTimeoutMs = options.turnstileTimeoutMs ?? DEFAULT_TURNSTILE_TIMEOUT_MS;
     this.cleanLoginSilentWaitMs = options.cleanLoginSilentWaitMs ?? DEFAULT_CLEAN_LOGIN_SILENT_WAIT_MS;
+    this.turnstileSettleWaitMs =
+      options.turnstileSettleWaitMs ?? Math.min(DEFAULT_TURNSTILE_SETTLE_WAIT_MS, this.cleanLoginSilentWaitMs);
+    this.cleanLoginReadyTimeoutMs =
+      options.cleanLoginReadyTimeoutMs ?? DEFAULT_CLEAN_LOGIN_READY_TIMEOUT_MS;
     this.cleanLoginPollIntervalMs = options.cleanLoginPollIntervalMs ?? DEFAULT_CLEAN_LOGIN_POLL_INTERVAL_MS;
     this.cleanLoginTimeoutMs = options.cleanLoginTimeoutMs ?? DEFAULT_CLEAN_LOGIN_TIMEOUT_MS;
     this.httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
@@ -1042,7 +1058,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
       }
     };
 
-    const handle = await this.launchCleanBrowser('about:blank');
+    const handle = await this.launchCleanBrowser('about:blank', input.portalAccount.id);
     try {
       const firstAttempt = await runWithBrowser(handle, nodeClient);
       if (!firstAttempt.needsReauth && firstAttempt.result) {
@@ -1056,7 +1072,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     this.clearCookies(input.portalAccount.id);
     nodeClient = await this.loginWithCleanStockChrome(input.portalAccount, input.password, input.onProgress);
 
-    const reHandle = await this.launchCleanBrowser('about:blank');
+    const reHandle = await this.launchCleanBrowser('about:blank', input.portalAccount.id);
     try {
       const secondAttempt = await runWithBrowser(reHandle, nodeClient);
       if (secondAttempt.needsReauth || !secondAttempt.result) {
@@ -1335,8 +1351,10 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
       messageRo: 'Deschid Chrome curat pentru autentificare în portalul Muntenia...'
     });
 
+    // Launch Chrome on about:blank so cold-profile initialization never races a
+    // CLI-arg navigation against CDP page.goto(), then perform one controlled navigation.
     const handle = await this.launchCleanBrowser(
-      `${this.baseUrl}/panel/dashboard`,
+      'about:blank',
       portalAccount.id,
       { headless: false }
     );
@@ -1344,60 +1362,116 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
       let cdp = await handle.connectCdp();
       try {
         const page = cdp.page;
-        await page.waitForLoadState('domcontentloaded').catch(() => undefined);
 
-        // Fast deterministic readiness wait: settle as soon as /panel/ OR login form is visible
-        const readyDeadline = Date.now() + 4_000;
-        let emailVisible = false;
-        while (Date.now() < readyDeadline) {
-          if (await this.isPageAuthenticated(page)) {
-            const cookies = await this.extractPortalCookies(cdp.context);
-            if (hasSessionCookie(cookies)) {
-              await cdp.browser.close().catch(() => undefined);
-              this.persistCookies(portalAccount.id, cookies);
-              return createNodeFetchHttpClient(
-                cookies,
-                this.fetchImpl,
-                this.baseHostname,
-                this.httpTimeoutMs
+        const isBlankUrl = (rawUrl: string): boolean => {
+          const trimmed = (rawUrl ?? '').trim().toLowerCase();
+          return trimmed === '' || trimmed === 'about:blank';
+        };
+
+        const isOnLoginUrl = (rawUrl: string): boolean => {
+          try {
+            const parsed = new URL(rawUrl);
+            return (
+              parsed.hostname.toLowerCase() === this.baseHostname &&
+              (parsed.pathname === '/' || /^\/login\/?$/i.test(parsed.pathname))
+            );
+          } catch {
+            return false;
+          }
+        };
+
+        const navigateSafely = async (targetUrl: string): Promise<void> => {
+          if (typeof page.goto !== 'function') return;
+          try {
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+          } catch (err) {
+            const pageClosed = (typeof page.isClosed === 'function' && page.isClosed()) || !handle.isAlive();
+            if (pageClosed || !isRecoverableNavigationError(err)) {
+              throw err;
+            }
+            await page.waitForLoadState?.('domcontentloaded', { timeout: 5_000 }).catch(() => undefined);
+          }
+        };
+
+        const isLoginFormVisible = async (): Promise<boolean> => {
+          const emailOk = await page.locator(portal.loginEmailInput).isVisible().catch(() => false);
+          if (!emailOk) return false;
+          const passwordLoc = page.locator(portal.loginPasswordInput);
+          if (typeof passwordLoc.isVisible === 'function') {
+            return passwordLoc.isVisible().catch(() => false);
+          }
+          return true;
+        };
+
+        const tryCaptureAuthenticatedClient = async (): Promise<ReturnType<typeof createNodeFetchHttpClient> | null> => {
+          const authed = await this.isPageAuthenticated(page).catch((err) => {
+            if (isRecoverableNavigationError(err)) return false;
+            throw err;
+          });
+          if (!authed) return null;
+          const cookies = await this.extractPortalCookies(cdp.context);
+          if (!hasSessionCookie(cookies)) return null;
+          await cdp.browser.close().catch(() => undefined);
+          this.persistCookies(portalAccount.id, cookies);
+          return createNodeFetchHttpClient(
+            cookies,
+            this.fetchImpl,
+            this.baseHostname,
+            this.httpTimeoutMs
+          );
+        };
+
+        const waitForReadyFormOrAuth = async (
+          timeoutMs: number
+        ): Promise<{ client?: ReturnType<typeof createNodeFetchHttpClient>; formVisible: boolean }> => {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            if ((typeof page.isClosed === 'function' && page.isClosed()) || !handle.isAlive()) {
+              throw new PortalAuthError(
+                'AUTH_FAILED',
+                'Fereastra de autentificare a fost închisă înainte de finalizare.'
               );
             }
-          }
-          emailVisible = await page.locator(portal.loginEmailInput).isVisible().catch(() => false);
-          if (emailVisible) {
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 100));
-        }
-
-        // Navigate once to login page if still not visible after initial redirect
-        if (!emailVisible) {
-          await page.goto(`${this.baseUrl}/`, { waitUntil: 'domcontentloaded' });
-          const formDeadline = Date.now() + 3_000;
-          while (Date.now() < formDeadline) {
-            if (await this.isPageAuthenticated(page)) {
-              const cookies = await this.extractPortalCookies(cdp.context);
-              if (hasSessionCookie(cookies)) {
-                await cdp.browser.close().catch(() => undefined);
-                this.persistCookies(portalAccount.id, cookies);
-                return createNodeFetchHttpClient(
-                  cookies,
-                  this.fetchImpl,
-                  this.baseHostname,
-                  this.httpTimeoutMs
-                );
-              }
-            }
-            emailVisible = await page.locator(portal.loginEmailInput).isVisible().catch(() => false);
-            if (emailVisible) {
-              break;
+            if (!isBlankUrl(page.url())) {
+              const authedClient = await tryCaptureAuthenticatedClient();
+              if (authedClient) return { client: authedClient, formVisible: false };
+              if (await isLoginFormVisible()) return { formVisible: true };
             }
             await new Promise((r) => setTimeout(r, 100));
           }
+          if (!isBlankUrl(page.url())) {
+            const authedClient = await tryCaptureAuthenticatedClient();
+            if (authedClient) return { client: authedClient, formVisible: false };
+            if (await isLoginFormVisible()) return { formVisible: true };
+          }
+          return { formVisible: false };
+        };
+
+        await navigateSafely(`${this.baseUrl}/panel/dashboard`);
+
+        // Wait up to 10s (cold-profile safe) for /panel/ OR settled login form inputs.
+        let ready = await waitForReadyFormOrAuth(this.cleanLoginReadyTimeoutMs);
+        if (ready.client) {
+          return ready.client;
         }
 
-        await page.locator(portal.loginEmailInput).fill(portalAccount.email);
-        await page.locator(portal.loginPasswordInput).fill(password);
+        // Only navigate to login fallback if settled URL is neither /panel/ nor the login page.
+        if (!ready.formVisible) {
+          const settledUrl = page.url();
+          if (!isPortalPanelUrl(settledUrl) && !isOnLoginUrl(settledUrl)) {
+            await navigateSafely(`${this.baseUrl}/`);
+          }
+          ready = await waitForReadyFormOrAuth(Math.min(this.cleanLoginReadyTimeoutMs, 5_000));
+          if (ready.client) {
+            return ready.client;
+          }
+        }
+
+        const emailLocator = page.locator(portal.loginEmailInput);
+        const passwordLocator = page.locator(portal.loginPasswordInput);
+
+        await emailLocator.fill(portalAccount.email);
+        await passwordLocator.fill(password);
 
         const codeInput = page.locator(portal.login2faInput);
         if ((await codeInput.count().catch(() => 0)) > 0) {
@@ -1409,21 +1483,49 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
           await remember.check().catch(() => undefined);
         }
 
-        await page.bringToFront().catch(() => undefined);
-        await handle.bringToFront?.().catch(() => undefined);
-
-        const hasTurnstile =
-          (await page.locator(portal.turnstileContainer).count().catch(() => 0)) > 0 ||
+        const hasTurnstileContainer =
+          (await page.locator(portal.turnstileContainer).count().catch(() => 0)) > 0;
+        let hasTurnstileIframe =
           (await page.locator(portal.turnstileIframe).count().catch(() => 0)) > 0;
+        const hasTurnstile = hasTurnstileContainer || hasTurnstileIframe;
 
-        // If no anti-bot widget is present at all (e.g. non-Turnstile flow), submit immediately.
+        // Give the Turnstile widget a brief, bounded, non-blocking settle moment so the
+        // verification box renders promptly before handing the window to the user.
+        if (hasTurnstile && !hasTurnstileIframe && this.turnstileSettleWaitMs > 0) {
+          const settleDeadline = Date.now() + this.turnstileSettleWaitMs;
+          while (Date.now() < settleDeadline) {
+            await new Promise((r) => setTimeout(r, 100));
+            hasTurnstileIframe =
+              (await page.locator(portal.turnstileIframe).count().catch(() => 0)) > 0;
+            if (hasTurnstileIframe) {
+              break;
+            }
+          }
+        }
+
+        // Verify email & password stuck in the DOM (retry once if empty or mismatched before detaching CDP).
+        if (typeof emailLocator.inputValue === 'function') {
+          const currentEmail = await emailLocator.inputValue().catch(() => '');
+          if (currentEmail !== portalAccount.email) {
+            await emailLocator.fill(portalAccount.email);
+          }
+        }
+        if (typeof passwordLocator.inputValue === 'function') {
+          const currentPassword = await passwordLocator.inputValue().catch(() => '');
+          if (currentPassword !== password) {
+            await passwordLocator.fill(password);
+          }
+        }
+
         // When Turnstile IS present, render a resolution-independent floating top banner
         // (100% outside <form>, zero DOM queries or coordinates against external HTML) and
         // detach CDP immediately so verification runs cleanly in unmodified stock Chrome.
         if (hasTurnstile && typeof (page as { evaluate?: unknown }).evaluate === 'function') {
           await injectPortalLoginBanner(page);
-          await handle.bringToFront?.().catch(() => undefined);
         }
+
+        await page.bringToFront().catch(() => undefined);
+        await handle.bringToFront?.().catch(() => undefined);
 
         if (!hasTurnstile) {
           await Promise.all([
@@ -2593,8 +2695,15 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
     const logoutCount = await page.locator(portal.logoutIndicator).count().catch(() => 0);
     if (logoutCount > 0) return true;
 
-    const html = await page.content();
-    return html.includes('logout') && !html.includes('name="password"');
+    try {
+      const html = await page.content();
+      return html.includes('logout') && !html.includes('name="password"');
+    } catch (err) {
+      if (isRecoverableNavigationError(err)) {
+        return false;
+      }
+      throw err;
+    }
   }
 
   private async performLogin(

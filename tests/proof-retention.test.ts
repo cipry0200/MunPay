@@ -267,6 +267,7 @@ function makeReauthBrowserHandle(refreshedCookies: PortalCookie[]): CleanStockBr
   const fakePage = {
     isClosed: () => false,
     url: () => 'https://muntenia.e-utilitati.ro/panel/dashboard',
+    goto: async () => undefined,
     waitForLoadState: async () => undefined,
     locator: (sel: string) => ({
       isVisible: async () => false,

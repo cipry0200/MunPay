@@ -1968,8 +1968,573 @@ describe('MunteniaEUtilitatiAdapter — 302 remember_web persistence & fast Turn
     expect(args.length).toBe(1);
     const fnSource = String(args[0]);
     expect(fnSource).toContain('munpay-login-guide');
+    expect(fnSource).toContain('Așteaptă bifa verde (verificarea de securitate)');
     expect(fnSource).toContain('Păstrează-mă conectat');
     expect(fnSource).not.toContain('getBoundingClientRect');
     expect(fnSource).not.toContain('querySelector');
+  });
+});
+
+describe('MunteniaEUtilitatiAdapter — cold-profile login resilience, prefill verification & profile isolation', () => {
+  const PERSONAL_ACCOUNT: PortalAccount = {
+    id: 'acct-personal-02',
+    label: 'Personal',
+    email: 'personal@example.invalid',
+    kind: 'personal',
+    hasStoredPassword: true,
+    lastSyncAt: null,
+    lastAnafSyncAt: null,
+    createdAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-28T00:00:00.000Z'
+  };
+
+  function makeDashboardOkFetch(): typeof fetch {
+    return vi.fn(async () =>
+      new Response(
+        `<div class="shell__account-name">Personal</div><div class="dashboard__meta"><strong>2026-12-28 12:00:00</strong></div><div class="dashboard__total-value">0,00 lei</div><a href="/logout">Ieși</a>`,
+        { status: 200 }
+      )
+    ) as unknown as typeof fetch;
+  }
+
+  it('launches about:blank on isolated muntenia-portal-<id>, performs one controlled goto, and raises window exactly once after banner injection', async () => {
+    const saved = new Map<string, PortalCookie[]>();
+    const cookieStore: PortalCookieStore = {
+      load: (id) => saved.get(id) ?? null,
+      save: (id, cookies) => saved.set(id, cookies),
+      clear: (id) => saved.delete(id)
+    };
+
+    const launchCalls: Array<{ profile: string; initialUrl?: string }> = [];
+    const gotoCalls: string[] = [];
+    const callOrder: string[] = [];
+    const bringToFront = vi.fn(async () => {
+      callOrder.push('handle.bringToFront');
+    });
+    const evaluateSpy = vi.fn(async () => {
+      callOrder.push('injectBanner');
+    });
+    const detachClose = vi.fn(async () => {
+      callOrder.push('detachCdp');
+    });
+    const terminate = vi.fn(async () => undefined);
+
+    let currentUrl = 'about:blank';
+    let polled = 0;
+
+    const handle: CleanStockBrowserHandle = {
+      profile: 'muntenia-portal-acct-personal-02',
+      profileDir: '/tmp/prof-personal',
+      port: 54401,
+      pid: 880001,
+      connectCdp: vi.fn(async () => {
+        const authed = polled >= 1;
+        if (authed) {
+          currentUrl = 'https://muntenia.e-utilitati.ro/panel/dashboard';
+        }
+        return {
+          browser: { close: detachClose } as never,
+          context: {
+            cookies: async () => [
+              {
+                name: 'stejarultech_session',
+                value: 'sess_isolated_ok',
+                domain: 'muntenia.e-utilitati.ro',
+                path: '/',
+                expires: -1,
+                httpOnly: true,
+                secure: true,
+                sameSite: 'Lax' as const
+              }
+            ]
+          } as never,
+          page: {
+            url: () => currentUrl,
+            isClosed: () => false,
+            waitForLoadState: async () => undefined,
+            bringToFront: async () => undefined,
+            evaluate: evaluateSpy,
+            goto: async (url: string) => {
+              gotoCalls.push(url);
+              // Simulate /panel/dashboard 302 redirect to login page
+              currentUrl = 'https://muntenia.e-utilitati.ro/';
+            },
+            content: async () => (authed ? '<a href="/logout">Ieși</a>' : '<input name="password" />'),
+            locator: (sel: string) => {
+              if (sel === 'input[name="email"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: async () => undefined,
+                  inputValue: async () => PERSONAL_ACCOUNT.email
+                };
+              }
+              if (sel === 'input[name="password"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: async () => undefined,
+                  inputValue: async () => 'personal-secret'
+                };
+              }
+              if (sel === 'input[name="code"]') return { count: async () => 1, fill: async () => undefined };
+              if (sel === 'input[name="remember"]') return { count: async () => 1, isChecked: async () => false, check: async () => undefined };
+              if (sel === '.cf-turnstile') return { count: async () => (authed ? 0 : 1) };
+              if (sel === 'iframe[src*="challenges.cloudflare.com"]') return { count: async () => (authed ? 0 : 1) };
+              if (sel.includes('logout')) return { count: async () => (authed ? 1 : 0) };
+              return { count: async () => 0, isVisible: async () => false };
+            }
+          } as never
+        };
+      }),
+      listTabs: vi.fn(async () => {
+        polled++;
+        return [
+          {
+            id: 't1',
+            type: 'page',
+            title: 'Panou principal',
+            url: 'https://muntenia.e-utilitati.ro/panel/dashboard'
+          }
+        ];
+      }),
+      bringToFront,
+      isAlive: () => true,
+      terminate
+    };
+
+    const adapter = new MunteniaEUtilitatiAdapter({
+      supervisor: createDummySupervisor(),
+      manifestService: createManifestService(),
+      cookieStore,
+      fetchImpl: makeDashboardOkFetch(),
+      cleanLoginPollIntervalMs: 10,
+      cleanLoginTimeoutMs: 2_000,
+      turnstileSettleWaitMs: 50,
+      cleanBrowserLauncher: async (profile, options) => {
+        launchCalls.push({ profile, initialUrl: options?.initialUrl });
+        return handle;
+      }
+    });
+
+    await adapter.syncAll(PERSONAL_ACCOUNT, 'personal-secret');
+
+    expect(launchCalls).toEqual([
+      { profile: 'muntenia-portal-acct-personal-02', initialUrl: 'about:blank' }
+    ]);
+    expect(gotoCalls).toEqual(['https://muntenia.e-utilitati.ro/panel/dashboard']);
+    expect(bringToFront).toHaveBeenCalledTimes(1);
+    expect(callOrder.slice(0, 3)).toEqual(['injectBanner', 'handle.bringToFront', 'detachCdp']);
+    expect(terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it('survives transient NavigationAbortedError on page.goto and mid-redirect page.content() error in isPageAuthenticated without closing Chrome', async () => {
+    const saved = new Map<string, PortalCookie[]>();
+    const cookieStore: PortalCookieStore = {
+      load: (id) => saved.get(id) ?? null,
+      save: (id, cookies) => saved.set(id, cookies),
+      clear: (id) => saved.delete(id)
+    };
+
+    let currentUrl = 'about:blank';
+    let contentCalls = 0;
+    let polled = 0;
+    let terminatedBeforePoll = false;
+    const emailFill = vi.fn(async () => undefined);
+    const passwordFill = vi.fn(async () => undefined);
+    const terminate = vi.fn(async () => {
+      if (polled === 0) terminatedBeforePoll = true;
+    });
+
+    const handle: CleanStockBrowserHandle = {
+      profile: 'muntenia-portal-acct-personal-02',
+      profileDir: '/tmp/prof-personal',
+      port: 54402,
+      pid: 880002,
+      connectCdp: vi.fn(async () => {
+        const authed = polled >= 1;
+        if (authed) {
+          currentUrl = 'https://muntenia.e-utilitati.ro/panel/dashboard';
+        }
+        return {
+          browser: { close: async () => undefined } as never,
+          context: {
+            cookies: async () => [
+              {
+                name: 'stejarultech_session',
+                value: 'sess_recovered',
+                domain: 'muntenia.e-utilitati.ro',
+                path: '/',
+                expires: -1,
+                httpOnly: true,
+                secure: true,
+                sameSite: 'Lax' as const
+              }
+            ]
+          } as never,
+          page: {
+            url: () => currentUrl,
+            isClosed: () => false,
+            waitForLoadState: async () => undefined,
+            bringToFront: async () => undefined,
+            goto: async () => {
+              // Simulate Playwright NavigationAbortedError when /panel/dashboard redirects concurrently
+              currentUrl = 'https://muntenia.e-utilitati.ro/panel/dashboard';
+              throw new Error(
+                'page.goto: Navigation to "https://muntenia.e-utilitati.ro/panel/dashboard" is interrupted by another navigation to "https://muntenia.e-utilitati.ro/"'
+              );
+            },
+            content: async () => {
+              contentCalls++;
+              if (!authed && contentCalls <= 2) {
+                // Mid-redirect error that previously threw uncaught and closed Chrome
+                if (contentCalls === 2) {
+                  currentUrl = 'https://muntenia.e-utilitati.ro/';
+                }
+                throw new Error(
+                  'page.content: Unable to retrieve content because the page is navigating and changing the content.'
+                );
+              }
+              return authed ? '<a href="/logout">Ieși</a>' : '<input name="password" />';
+            },
+            locator: (sel: string) => {
+              if (sel === 'input[name="email"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: emailFill,
+                  inputValue: async () => PERSONAL_ACCOUNT.email
+                };
+              }
+              if (sel === 'input[name="password"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: passwordFill,
+                  inputValue: async () => 'personal-secret'
+                };
+              }
+              if (sel === 'input[name="code"]') return { count: async () => 0, fill: async () => undefined };
+              if (sel === 'input[name="remember"]') return { count: async () => 1, isChecked: async () => true, check: async () => undefined };
+              if (sel === '.cf-turnstile') return { count: async () => (authed ? 0 : 1) };
+              if (sel === 'iframe[src*="challenges.cloudflare.com"]') return { count: async () => (authed ? 0 : 1) };
+              if (sel.includes('logout')) return { count: async () => (authed ? 1 : 0) };
+              return { count: async () => 0, isVisible: async () => false };
+            }
+          } as never
+        };
+      }),
+      listTabs: vi.fn(async () => {
+        polled++;
+        return [
+          {
+            id: 't1',
+            type: 'page',
+            title: 'Panou principal',
+            url: 'https://muntenia.e-utilitati.ro/panel/dashboard'
+          }
+        ];
+      }),
+      bringToFront: vi.fn(async () => undefined),
+      isAlive: () => true,
+      terminate
+    };
+
+    const adapter = new MunteniaEUtilitatiAdapter({
+      supervisor: createDummySupervisor(),
+      manifestService: createManifestService(),
+      cookieStore,
+      fetchImpl: makeDashboardOkFetch(),
+      cleanLoginReadyTimeoutMs: 2_000,
+      cleanLoginPollIntervalMs: 10,
+      cleanLoginTimeoutMs: 2_000,
+      turnstileSettleWaitMs: 50,
+      cleanBrowserLauncher: async () => handle
+    });
+
+    const res = await adapter.syncAll(PERSONAL_ACCOUNT, 'personal-secret');
+    expect(res.portalAccountId).toBe(PERSONAL_ACCOUNT.id);
+    expect(contentCalls).toBeGreaterThanOrEqual(2);
+    expect(terminatedBeforePoll).toBe(false);
+    expect(emailFill).toHaveBeenCalledWith(PERSONAL_ACCOUNT.email);
+    expect(passwordFill).toHaveBeenCalledWith('personal-secret');
+    expect(saved.get(PERSONAL_ACCOUNT.id)?.[0]?.value).toBe('sess_recovered');
+  });
+
+  it('retries email and password fill once when inputValue() readback reports empty or mismatched values before detaching CDP', async () => {
+    const saved = new Map<string, PortalCookie[]>();
+    const cookieStore: PortalCookieStore = {
+      load: (id) => saved.get(id) ?? null,
+      save: (id, cookies) => saved.set(id, cookies),
+      clear: (id) => saved.delete(id)
+    };
+
+    let currentUrl = 'about:blank';
+    let polled = 0;
+    let emailValue = '';
+    let passwordValue = '';
+    let emailFillCalls = 0;
+    let passwordFillCalls = 0;
+    const emailReadBacks: string[] = [];
+    const passwordReadBacks: string[] = [];
+
+    const handle: CleanStockBrowserHandle = {
+      profile: 'muntenia-portal-acct-personal-02',
+      profileDir: '/tmp/prof-personal',
+      port: 54403,
+      pid: 880003,
+      connectCdp: vi.fn(async () => {
+        const authed = polled >= 1;
+        if (authed) currentUrl = 'https://muntenia.e-utilitati.ro/panel/dashboard';
+        return {
+          browser: { close: async () => undefined } as never,
+          context: {
+            cookies: async () => [
+              {
+                name: 'stejarultech_session',
+                value: 'sess_refill_ok',
+                domain: 'muntenia.e-utilitati.ro',
+                path: '/',
+                expires: -1,
+                httpOnly: true,
+                secure: true,
+                sameSite: 'Lax' as const
+              }
+            ]
+          } as never,
+          page: {
+            url: () => currentUrl,
+            isClosed: () => false,
+            waitForLoadState: async () => undefined,
+            bringToFront: async () => undefined,
+            goto: async () => {
+              currentUrl = 'https://muntenia.e-utilitati.ro/';
+            },
+            content: async () => (authed ? '<a href="/logout">Ieși</a>' : '<input name="password" />'),
+            locator: (sel: string) => {
+              if (sel === 'input[name="email"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: async (val: string) => {
+                    emailFillCalls++;
+                    // Simulate first fill getting truncated/cleared, second fill sticking
+                    emailValue = emailFillCalls === 1 ? '' : val;
+                  },
+                  inputValue: async () => {
+                    emailReadBacks.push(emailValue);
+                    return emailValue;
+                  }
+                };
+              }
+              if (sel === 'input[name="password"]') {
+                return {
+                  isVisible: async () => currentUrl === 'https://muntenia.e-utilitati.ro/',
+                  fill: async (val: string) => {
+                    passwordFillCalls++;
+                    // Simulate first password fill getting wiped before detach, second fill sticking
+                    passwordValue = passwordFillCalls === 1 ? '' : val;
+                  },
+                  inputValue: async () => {
+                    passwordReadBacks.push(passwordValue);
+                    return passwordValue;
+                  }
+                };
+              }
+              if (sel === 'input[name="code"]') return { count: async () => 0, fill: async () => undefined };
+              if (sel === 'input[name="remember"]') return { count: async () => 1, isChecked: async () => false, check: async () => undefined };
+              if (sel === '.cf-turnstile') return { count: async () => (authed ? 0 : 1) };
+              if (sel === 'iframe[src*="challenges.cloudflare.com"]') return { count: async () => (authed ? 0 : 1) };
+              if (sel.includes('logout')) return { count: async () => (authed ? 1 : 0) };
+              return { count: async () => 0, isVisible: async () => false };
+            }
+          } as never
+        };
+      }),
+      listTabs: vi.fn(async () => {
+        polled++;
+        return [
+          {
+            id: 't1',
+            type: 'page',
+            title: 'Panou principal',
+            url: 'https://muntenia.e-utilitati.ro/panel/dashboard'
+          }
+        ];
+      }),
+      bringToFront: vi.fn(async () => undefined),
+      isAlive: () => true,
+      terminate: vi.fn(async () => undefined)
+    };
+
+    const adapter = new MunteniaEUtilitatiAdapter({
+      supervisor: createDummySupervisor(),
+      manifestService: createManifestService(),
+      cookieStore,
+      fetchImpl: makeDashboardOkFetch(),
+      cleanLoginPollIntervalMs: 10,
+      cleanLoginTimeoutMs: 2_000,
+      turnstileSettleWaitMs: 50,
+      cleanBrowserLauncher: async () => handle
+    });
+
+    await adapter.syncAll(PERSONAL_ACCOUNT, 'personal-secret');
+
+    expect(emailReadBacks).toEqual(['']);
+    expect(passwordReadBacks).toEqual(['']);
+    expect(emailFillCalls).toBe(2);
+    expect(passwordFillCalls).toBe(2);
+    expect(emailValue).toBe(PERSONAL_ACCOUNT.email);
+    expect(passwordValue).toBe('personal-secret');
+  });
+
+  it('passes input.portalAccount.id to launchCleanBrowser in uploadPaymentProof on both initial and reauth attempts', async () => {
+    const proofPath = makeTempProofPdf();
+    const launchedProfiles: Array<{ profile: string; initialUrl?: string }> = [];
+    let launchIndex = 0;
+
+    const saved = new Map<string, PortalCookie[]>();
+    saved.set(PERSONAL_ACCOUNT.id, [...VALID_COOKIES]);
+    const cookieStore: PortalCookieStore = {
+      load: (id) => saved.get(id) ?? null,
+      save: (id, cookies) => saved.set(id, cookies),
+      clear: (id) => saved.delete(id)
+    };
+
+    const fetchImpl = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith('/panel/dashboard')) {
+        return new Response('<html><a href="/logout">Ieși</a></html>', { status: 200 });
+      }
+      if (url.includes('/panel/dashboard/consumption235')) {
+        return new Response(
+          '<section data-consumption-invoices data-id="235" data-pay="1" data-iban="RO98RNCB0074029236240001"><input data-csrf value="csrf_tok_p"></section>',
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/panel/dashboard/info')) {
+        return new Response(
+          JSON.stringify({
+            recordsTotal: 1,
+            data: [{ invoice_id: '9290', invoice_number: '99001122', paid: 0, payment_status: 0, documentsBlob_id: null }]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const adapter = new MunteniaEUtilitatiAdapter({
+      supervisor: createDummySupervisor(),
+      manifestService: createManifestService(),
+      cookieStore,
+      fetchImpl,
+      cleanLoginPollIntervalMs: 10,
+      cleanLoginTimeoutMs: 2_000,
+      turnstileSettleWaitMs: 50,
+      cleanBrowserLauncher: async (profile, options) => {
+        launchedProfiles.push({ profile, initialUrl: options?.initialUrl });
+        const idx = ++launchIndex;
+        // idx 1: initial upload browser sees unauthenticated page -> triggers needsReauth
+        // idx 2: loginWithCleanStockChrome logs in cleanly
+        // idx 3: second upload browser after reauth -> also returns unauthenticated so test finishes deterministically
+        if (idx === 2) {
+          let currentUrl = 'about:blank';
+          let polled = 0;
+          return {
+            profile,
+            profileDir: '/tmp/prof-personal',
+            port: 54410,
+            pid: 880010,
+            connectCdp: async () => {
+              const authed = polled >= 1;
+              if (authed) currentUrl = 'https://muntenia.e-utilitati.ro/panel/dashboard';
+              return {
+                browser: { close: async () => undefined } as never,
+                context: {
+                  cookies: async () => [
+                    {
+                      name: 'stejarultech_session',
+                      value: 'sess_reauthed',
+                      domain: 'muntenia.e-utilitati.ro',
+                      path: '/',
+                      expires: -1,
+                      httpOnly: true,
+                      secure: true,
+                      sameSite: 'Lax' as const
+                    }
+                  ]
+                } as never,
+                page: {
+                  url: () => currentUrl,
+                  isClosed: () => false,
+                  waitForLoadState: async () => undefined,
+                  bringToFront: async () => undefined,
+                  goto: async () => {
+                    currentUrl = 'https://muntenia.e-utilitati.ro/';
+                  },
+                  content: async () => (authed ? '<a href="/logout">Ieși</a>' : '<input name="password" />'),
+                  locator: (sel: string) => {
+                    if (sel === 'input[name="email"]') return { isVisible: async () => !authed, fill: async () => undefined, inputValue: async () => PERSONAL_ACCOUNT.email };
+                    if (sel === 'input[name="password"]') return { isVisible: async () => !authed, fill: async () => undefined, inputValue: async () => 'personal-secret' };
+                    if (sel === 'input[name="code"]') return { count: async () => 0, fill: async () => undefined };
+                    if (sel === 'input[name="remember"]') return { count: async () => 1, isChecked: async () => true, check: async () => undefined };
+                    if (sel === '.cf-turnstile') return { count: async () => (authed ? 0 : 1) };
+                    if (sel === 'iframe[src*="challenges.cloudflare.com"]') return { count: async () => (authed ? 0 : 1) };
+                    if (sel.includes('logout')) return { count: async () => (authed ? 1 : 0) };
+                    return { count: async () => 0, isVisible: async () => false };
+                  }
+                } as never
+              };
+            },
+            listTabs: async () => {
+              polled++;
+              return [{ id: 't1', type: 'page', title: 'Panel', url: 'https://muntenia.e-utilitati.ro/panel/dashboard' }];
+            },
+            bringToFront: async () => undefined,
+            isAlive: () => true,
+            terminate: async () => undefined
+          };
+        }
+
+        // Upload browser handles (idx 1 and idx 3)
+        return {
+          profile,
+          profileDir: '/tmp/prof-personal',
+          port: 54410 + idx,
+          pid: 880010 + idx,
+          connectCdp: async () => ({
+            browser: { close: async () => undefined } as never,
+            context: { addCookies: async () => undefined } as never,
+            page: {
+              url: () => 'https://muntenia.e-utilitati.ro/',
+              isClosed: () => false,
+              goto: async () => undefined,
+              content: async () => '<input name="password" />',
+              locator: (sel: string) => {
+                if (sel === 'input[name="email"]') return { isVisible: async () => true };
+                return { count: async () => 0 };
+              }
+            } as never
+          }),
+          listTabs: async () => [],
+          isAlive: () => true,
+          terminate: async () => undefined
+        };
+      }
+    });
+
+    await expect(
+      adapter.uploadPaymentProof({
+        portalAccount: PERSONAL_ACCOUNT,
+        password: 'personal-secret',
+        consumptionId: '235',
+        invoiceId: '9290',
+        invoiceNumber: '99001122',
+        issueDate: '2026-11-30',
+        proofFilePath: proofPath
+      })
+    ).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
+
+    expect(launchedProfiles).toEqual([
+      { profile: 'muntenia-portal-acct-personal-02', initialUrl: 'about:blank' },
+      { profile: 'muntenia-portal-acct-personal-02', initialUrl: 'about:blank' },
+      { profile: 'muntenia-portal-acct-personal-02', initialUrl: 'about:blank' }
+    ]);
   });
 });
