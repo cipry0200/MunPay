@@ -8,10 +8,11 @@
 
 ## 1. Cerințe minime
 
-- **macOS:** Apple Silicon (`M1`/`M2`/`M3`/`M4` — fișierul `MunPay-0.4.1-mac-arm64.dmg`) sau Intel (`MunPay-0.4.1-mac-x64.dmg`).
+- **macOS:** Apple Silicon (`M1`/`M2`/`M3`/`M4` — fișierul `MunPay-0.4.1-mac-arm64.dmg`) sau Intel (`MunPay-0.4.1-mac-x64.dmg`). Poți verifica rapid din meniul ** → Despre acest Mac** (*About This Mac*).
 - **Windows:** Windows 10 / 11 pe 64 de biți (`MunPay-0.4.1-win-x64.exe`).
-- **Browser instalat:** Google Chrome (recomandat) sau Microsoft Edge.
+- **Browser instalat:** Google Chrome (recomandat) sau Microsoft Edge. Pe **Windows 10/11**, Microsoft Edge este deja preinstalat (nu trebuie instalat separat). Pe **macOS**, Safari nu poate fi folosit pentru automatizare — dacă nu ai încă **Google Chrome** (sau Edge) instalat, MunPay pornește normal, dar afișează **`Browser neconfigurat`** în stânga jos până instalezi Google Chrome în *Applications (Aplicații)* și apeși **Setări → Verifică din nou** (sau repornești MunPay).
 - **Telefon:** BCR George ID activ pentru aprobarea plăților.
+- **Totul inclus în kit:** Toate celelalte componente (motorul aplicației, baza de date locală, citirea automată PDF/OCR română & engleză și selectorii semnați) sunt incluse direct în kit — nu este nevoie de Python, Node.js sau OCR instalat separat.
 
 ---
 
@@ -20,18 +21,21 @@
 1. Deschide fișierul **`MunPay-0.4.1-mac-arm64.dmg`** (sau varianta `mac-x64` pentru Mac-uri Intel mai vechi).
 2. Trage iconița **MunPay** în folderul **Applications (Aplicații)**.
 3. **Prima deschidere (normal pentru aplicații fără certificat comercial Apple):**
-   - Dacă macOS afișează mesajul că dezvoltatorul nu poate fi verificat, apasă **OK / Terminat**.
-   - Deschide **Setări sistem → Intimitate și securitate**, derulează jos la mesajul despre **MunPay** și apasă **Deschide oricum** (*Open Anyway*), apoi confirmă cu parola/Touch ID.
+   - Dacă macOS afișează mesajul că dezvoltatorul nu poate fi verificat, apasă **OK / Terminat** (*Done*) — **nu** apăsa *Mută în Coș* (*Move to Trash*).
+   - Deschide **Setări sistem → Intimitate și securitate** (*System Settings → Privacy & Security*), derulează jos la mesajul despre **MunPay** și apasă **Deschide oricum** (*Open Anyway*), apoi confirmă cu parola/Touch ID.
    - Acest pas se face **o singură dată**, la prima pornire.
 
 ---
 
 ## 3. Instalare pe Windows
 
-1. Rulează fișierul **`MunPay-0.4.1-win-x64.exe`**.
-2. **Prima rulare (normal pentru aplicații nesemnate comercial):**
+1. Descarcă fișierul **`MunPay-0.4.1-win-x64.exe`**. Dacă browserul blochează descărcarea unei aplicații noi fără semnătură comercială:
+   - în **Microsoft Edge**: apasă **`...`** lângă fișier → **Păstrează** (*Keep*) → **Afișați mai multe** (*Show more*) → **Păstrează oricum** (*Keep anyway*);
+   - în **Google Chrome**: deschide **Descărcări** (`Ctrl+J`) → **Păstrează fișierul suspect** (*Keep unverified file*) → **Păstrează oricum** (*Keep anyway*).
+2. Rulează fișierul **`MunPay-0.4.1-win-x64.exe`**.
+3. **Prima rulare (normal pentru aplicații nesemnate comercial):**
    - Dacă apare ecranul albastru **Windows protected your PC (SmartScreen)**, apasă **Mai multe informații** (*More info*) și apoi **Rulați oricum** (*Run anyway*).
-3. Urmează pașii instalatorului; la final vei avea scurtătură **MunPay** pe Desktop și în meniul Start.
+4. Urmează pașii instalatorului; la final vei avea scurtătură **MunPay** pe Desktop și în meniul Start.
 
 ---
 
@@ -39,14 +43,14 @@
 
 1. La prima deschidere, **MunPay** îți cere în 4 pași simpli:
    - conectarea contului de portal **`muntenia.e-utilitati.ro`** (poți explora înainte și **Modul demonstrativ**, cu date fictive). La prima conectare, Chrome se deschide cu datele precompletate și **„Păstrează-mă conectat”** deja bifat — confirmă verificarea de securitate și apasă **„Intră în cont”**; apoi **MunPay** păstrează sesiunea activă automat în fundal;
-   - verificarea browserului detectat (Chrome / Edge);
+   - asocierea **bisericilor și casierilor** descoperiți din portal;
    - **ID-ul de utilizator BCR George (sau Alias)** (salvat criptat exclusiv în Keychain / Credential Manager pe calculatorul tău — parola și aprobarea rămân mereu pe telefon). **Cum îl găsești rapid (Android & iOS):**
      1. Deschide aplicația **George** de pe telefon.
      2. Apasă pe **Profil** (iconița sau poza ta din colțul din dreapta sus).
      3. Intră la **Autentificare și semnare**.
      4. Apasă pe prima rubrică de sus, **ID utilizator și alias**, apoi copiază **ID-ul de utilizator** (sau **Alias-ul**, dacă ți-ai configurat unul). *ID-ul de utilizator există la orice cont BCR; alias-ul este opțional — MunPay acceptă oricare dintre ele.*
    - opțional, preferința **WhatsApp**: **Mod sigur** (recomandat — pregătește mesajul și PDF-ul, iar tu apeși *Trimite*).
-2. În **Setări → Biserici / Casieri** poți verifica numerele de telefon ale casierilor și dacă anumite locații sunt plătite personal.
+2. Starea browserului (`Browser pregătit` / `Browser neconfigurat`) apare în colțul din stânga jos (și poate fi verificată din **Setări → Browser pentru portal și George**), iar numerele de telefon ale casierilor și opțiunile pentru locațiile plătite personal se gestionează din **Setări → Biserici, Casieri și Șabloane WhatsApp**.
 
 ---
 
