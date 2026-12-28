@@ -30,6 +30,10 @@ import type {
   OpenTransferProofResult,
   PaymentTransfer,
   PortalAccount,
+  PortalHistoryImportPreview,
+  PortalHistoryImportProgressEvent,
+  PortalHistoryImportResult,
+  PortalHistoryScope,
   PreparedPaymentPreview,
   SourceAccountInfo,
   StatementCsvImportPreview,
@@ -322,6 +326,17 @@ export const ReportsGenerateSchema = z.object({
 
 export const ReportsExportPdfSchema = ReportsGenerateSchema;
 
+export const PortalHistoryScopeSchema = z.enum(['all', 'current_year', 'last_12_months']);
+
+export const PreviewPortalHistoryImportSchema = z.object({
+  scope: PortalHistoryScopeSchema.optional().default('all')
+});
+
+export const CommitPortalHistoryImportSchema = z.object({
+  scope: PortalHistoryScopeSchema.optional().default('all'),
+  downloadLocalPdfs: z.boolean().optional().default(false)
+});
+
 export const SaveGeorgeUserIdSchema = z.object({
   userId: z
     .string()
@@ -416,6 +431,8 @@ export const IPC_CHANNELS = {
   importCommitProofs: 'import:commitProofs',
   importPreviewStatementCsv: 'import:previewStatementCsv',
   importCommitStatementCsv: 'import:commitStatementCsv',
+  importPreviewPortalHistory: 'import:previewPortalHistory',
+  importCommitPortalHistory: 'import:commitPortalHistory',
   reportsGenerate: 'reports:generate',
   reportsExportCsv: 'reports:exportCsv',
   reportsExportPdf: 'reports:exportPdf',
@@ -432,6 +449,7 @@ export const IPC_CHANNELS = {
   eventBatchProgress: 'event:batchProgress',
   eventWhatsAppStatus: 'event:whatsappStatus',
   eventCloseGuardRequested: 'event:closeGuardRequested',
+  eventPortalHistoryImportProgress: 'event:portalHistoryImportProgress',
   importProgress: 'import:progress'
 } as const;
 
@@ -505,6 +523,13 @@ export interface WindowApi {
   commitStatementCsvImport(
     input: z.infer<typeof ImportCommitStatementCsvSchema>
   ): Promise<StatementCsvImportResult>;
+  previewPortalHistoryImport(input?: {
+    scope?: PortalHistoryScope;
+  }): Promise<PortalHistoryImportPreview>;
+  commitPortalHistoryImport(input: {
+    scope: PortalHistoryScope;
+    downloadLocalPdfs: boolean;
+  }): Promise<PortalHistoryImportResult>;
   generateCommunityReport(
     input: z.input<typeof ReportsGenerateSchema>
   ): Promise<MonthlyCommunityReport>;
@@ -527,5 +552,8 @@ export interface WindowApi {
   onBatchProgress(listener: (progress: BatchRunProgress) => void): () => void;
   onWhatsAppStatus(listener: (status: WhatsAppSessionStatus) => void): () => void;
   onCloseGuardRequested(listener: (payload: { reasonRo: string }) => void): () => void;
+  onPortalHistoryImportProgress(
+    listener: (event: PortalHistoryImportProgressEvent) => void
+  ): () => void;
   onImportProgress?: (cb: (evt: StatementImportProgressEvent) => void) => () => void;
 }

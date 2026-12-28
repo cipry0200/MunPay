@@ -8,8 +8,8 @@
 
 ## 1. Cerințe minime
 
-- **macOS:** Apple Silicon (`M1`/`M2`/`M3`/`M4` — fișierul `MunPay-0.4.1-mac-arm64.dmg`) sau Intel (`MunPay-0.4.1-mac-x64.dmg`). Poți verifica rapid din meniul ** → Despre acest Mac** (*About This Mac*).
-- **Windows:** Windows 10 / 11 pe 64 de biți (`MunPay-0.4.1-win-x64.exe`).
+- **macOS:** Apple Silicon (`M1`/`M2`/`M3`/`M4` — fișierul `MunPay-0.4.2-mac-arm64.dmg`) sau Intel (`MunPay-0.4.2-mac-x64.dmg`). Poți verifica rapid din meniul ** → Despre acest Mac** (*About This Mac*).
+- **Windows:** Windows 10 / 11 pe 64 de biți (`MunPay-0.4.2-win-x64.exe`).
 - **Browser instalat:** Google Chrome (recomandat) sau Microsoft Edge. Pe **Windows 10/11**, Microsoft Edge este deja preinstalat (nu trebuie instalat separat). Pe **macOS**, Safari nu poate fi folosit pentru automatizare — dacă nu ai încă **Google Chrome** (sau Edge) instalat, MunPay pornește normal, dar afișează **`Browser neconfigurat`** în stânga jos până instalezi Google Chrome în *Applications (Aplicații)* și apeși **Setări → Verifică din nou** (sau repornești MunPay).
 - **Telefon:** BCR George ID activ pentru aprobarea plăților.
 - **Totul inclus în kit:** Toate celelalte componente (motorul aplicației, baza de date locală, citirea automată PDF/OCR română & engleză și selectorii semnați) sunt incluse direct în kit — nu este nevoie de Python, Node.js sau OCR instalat separat.
@@ -18,7 +18,7 @@
 
 ## 2. Instalare pe macOS
 
-1. Deschide fișierul **`MunPay-0.4.1-mac-arm64.dmg`** (sau varianta `mac-x64` pentru Mac-uri Intel mai vechi).
+1. Deschide fișierul **`MunPay-0.4.2-mac-arm64.dmg`** (sau varianta `mac-x64` pentru Mac-uri Intel mai vechi).
 2. Trage iconița **MunPay** în folderul **Applications (Aplicații)**.
 3. **Prima deschidere (normal pentru aplicații fără certificat comercial Apple):**
    - Dacă macOS afișează mesajul că dezvoltatorul nu poate fi verificat, apasă **OK / Terminat** (*Done*) — **nu** apăsa *Mută în Coș* (*Move to Trash*).
@@ -29,10 +29,10 @@
 
 ## 3. Instalare pe Windows
 
-1. Descarcă fișierul **`MunPay-0.4.1-win-x64.exe`**. Dacă browserul blochează descărcarea unei aplicații noi fără semnătură comercială:
+1. Descarcă fișierul **`MunPay-0.4.2-win-x64.exe`**. Dacă browserul blochează descărcarea unei aplicații noi fără semnătură comercială:
    - în **Microsoft Edge**: apasă **`...`** lângă fișier → **Păstrează** (*Keep*) → **Afișați mai multe** (*Show more*) → **Păstrează oricum** (*Keep anyway*);
    - în **Google Chrome**: deschide **Descărcări** (`Ctrl+J`) → **Păstrează fișierul suspect** (*Keep unverified file*) → **Păstrează oricum** (*Keep anyway*).
-2. Rulează fișierul **`MunPay-0.4.1-win-x64.exe`**.
+2. Rulează fișierul **`MunPay-0.4.2-win-x64.exe`**.
 3. **Prima rulare (normal pentru aplicații nesemnate comercial):**
    - Dacă apare ecranul albastru **Windows protected your PC (SmartScreen)**, apasă **Mai multe informații** (*More info*) și apoi **Rulați oricum** (*Run anyway*).
 4. Urmează pașii instalatorului; la final vei avea scurtătură **MunPay** pe Desktop și în meniul Start.

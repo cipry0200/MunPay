@@ -17,6 +17,7 @@ import {
   BackupPassphraseSchema,
   CleanupProofsSchema,
   CommitManualAttachSchema,
+  CommitPortalHistoryImportSchema,
   DeletePortalAccountSchema,
   GetInvoiceLinesSchema,
   ImportCommitProofsSchema,
@@ -30,6 +31,7 @@ import {
   OpenPathSchema,
   PortalAlreadyPaidSendCashierSchema,
   PrepareBatchSchema,
+  PreviewPortalHistoryImportSchema,
   ReconnectPortalAccountSchema,
   RecoverMissingPdfSchema,
   ReportsExportPdfSchema,
@@ -50,6 +52,7 @@ import { normalizeRoPhone } from '../../shared/phone';
 import { isDummyConferenceRef } from '../core/invoice-sync';
 import {
   buildCashierMonthlySummaryData,
+  PortalHistoryImporter,
   renderCashierMonthlyPdfBuffer,
   type ProofRetentionService
 } from '../core';
@@ -64,6 +67,7 @@ import type {
   InvoiceRecord,
   LocationRule,
   PortalAccount,
+  PortalHistoryImportProgressEvent,
   StatementCsvImportPreview,
   StatementImportProgressEvent
 } from '../../shared/types';
@@ -103,6 +107,7 @@ export interface IpcHandlerDeps {
   whatsappMessenger: IWhatsAppMessenger;
   orchestrator: PaymentOrchestrator;
   batchImporter?: IBatchImporter;
+  portalHistoryImporter?: PortalHistoryImporter;
   reportsService?: IReportsService;
   redactor: IDiagnosticRedactor & {
     registerSensitiveValue?: (value: string | null | undefined, kind?: 'secret' | 'name') => void;
@@ -135,6 +140,7 @@ type ExclusiveOpKind =
   | 'portal_lines'
   | 'import_proofs'
   | 'import_statement'
+  | 'import_portal_history'
   | 'export_report'
   | 'proof_cleanup';
 
@@ -595,6 +601,20 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
 
     const snap = buildDashboardSnapshot(deps);
     sendDashboardUpdated(snap);
+    if (allowInteractiveLogin) {
+      const mainWin = deps.getMainWindow();
+      if (mainWin && !(typeof mainWin.isDestroyed === 'function' && mainWin.isDestroyed())) {
+        try {
+          if (typeof mainWin.isMinimized === 'function' && mainWin.isMinimized()) {
+            mainWin.restore?.();
+          }
+          mainWin.show?.();
+          mainWin.focus?.();
+        } catch {
+          // Best-effort focus restore after interactive browser login
+        }
+      }
+    }
     return snap;
   }
 
@@ -1405,6 +1425,52 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       sendDashboardUpdated(buildDashboardSnapshot(deps));
       return result;
     });
+  });
+
+  handle(IPC_CHANNELS.importPreviewPortalHistory, (raw) => {
+    const input = PreviewPortalHistoryImportSchema.parse(raw ?? {});
+    const importer =
+      deps.portalHistoryImporter ??
+      new PortalHistoryImporter({
+        ledger: deps.ledger,
+        archiveFs: deps.archiveFs,
+        portalAdapter: deps.portalAdapter,
+        vault: deps.vault,
+        onAudit: (level, msg) => deps.redactor.record('import', level, msg)
+      });
+    return importer.preview(input.scope);
+  });
+
+  handle(IPC_CHANNELS.importCommitPortalHistory, async (raw) => {
+    assertIdle();
+    const input = CommitPortalHistoryImportSchema.parse(raw ?? {});
+    const importer =
+      deps.portalHistoryImporter ??
+      new PortalHistoryImporter({
+        ledger: deps.ledger,
+        archiveFs: deps.archiveFs,
+        portalAdapter: deps.portalAdapter,
+        vault: deps.vault,
+        onAudit: (level, msg) => deps.redactor.record('import', level, msg)
+      });
+    return runExclusive(
+      'import_portal_history',
+      'importul istoricului din platformă',
+      async () => {
+        const result = await importer.commit({
+          scope: input.scope,
+          downloadLocalPdfs: input.downloadLocalPdfs,
+          onProgress: (evt: PortalHistoryImportProgressEvent) => {
+            const win = deps.getMainWindow();
+            if (win && !(typeof win.isDestroyed === 'function' && win.isDestroyed())) {
+              win.webContents.send(IPC_CHANNELS.eventPortalHistoryImportProgress, evt);
+            }
+          }
+        });
+        sendDashboardUpdated(buildDashboardSnapshot(deps));
+        return result;
+      }
+    );
   });
 
   handle(IPC_CHANNELS.reportsGenerate, (raw) => {

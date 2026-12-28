@@ -120,3 +120,11 @@ export {
   ProofRetentionService,
   type ProofRetentionServiceDeps
 } from './proof-retention';
+export {
+  PortalHistoryImporter,
+  normalizePortalOpDate,
+  normalizePortalOpNumber,
+  computeEffectivePaidAmountBani,
+  matchesPortalHistoryScope,
+  type PortalHistoryImporterDeps
+} from './portal-history-importer';

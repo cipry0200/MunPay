@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   CreditCard,
   Eye,
   EyeOff,
@@ -723,6 +725,115 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       return;
     }
     setMonthToggleOverrides((prev) => ({ ...prev, [key]: !current }));
+  }
+
+  function isYearFullyExpanded(yearBucket: YearBucket, yearIdx: number): boolean {
+    if (!isYearExpanded(yearBucket.year, yearIdx)) return false;
+    return yearBucket.months.every((month, monthIdx) =>
+      isMonthExpandedInMonthsView(yearBucket.year, yearIdx, month.monthKey, monthIdx)
+    );
+  }
+
+  function setYearMonthsExpanded(yearBucket: YearBucket, yearIdx: number, expand: boolean) {
+    if (hasSearchQuery) {
+      setSearchFoldOverrides((prev) => {
+        const next = { ...prev };
+        if (expand) {
+          next[`y:${yearBucket.year}`] = true;
+        }
+        for (const month of yearBucket.months) {
+          next[`m:${effectiveYearFilter}:${yearBucket.year}:${month.monthKey}`] = expand;
+        }
+        return next;
+      });
+      return;
+    }
+
+    if (expand) {
+      if (yearIdx === 0) {
+        setCollapsedLatestYear(false);
+      } else {
+        setExpandedPriorYears((prev) => {
+          const next = new Set(prev);
+          next.add(yearBucket.year);
+          return next;
+        });
+      }
+    }
+
+    setMonthToggleOverrides((prev) => {
+      const next = { ...prev };
+      for (const month of yearBucket.months) {
+        next[`m:${effectiveYearFilter}:${yearBucket.year}:${month.monthKey}`] = expand;
+      }
+      return next;
+    });
+  }
+
+  const allVisibleMonthsExpanded =
+    grouping === 'months'
+      ? groupedByYear.length > 0 &&
+        groupedByYear.every((yb, yIdx) => isYearFullyExpanded(yb, yIdx))
+      : groupedByChurch.length > 0 &&
+        groupedByChurch.every((grp, cIdx) =>
+          grp.monthBuckets.every((m, mIdx) =>
+            isMonthExpandedInChurchView(grp.key, cIdx, m.monthKey, mIdx)
+          )
+        );
+
+  function toggleAllVisibleMonths() {
+    const expand = !allVisibleMonthsExpanded;
+    if (grouping === 'months') {
+      if (hasSearchQuery) {
+        setSearchFoldOverrides((prev) => {
+          const next = { ...prev };
+          for (const yb of groupedByYear) {
+            if (expand) next[`y:${yb.year}`] = true;
+            for (const m of yb.months) {
+              next[`m:${effectiveYearFilter}:${yb.year}:${m.monthKey}`] = expand;
+            }
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (expand) {
+        setCollapsedLatestYear(false);
+        if (groupedByYear.length > 1) {
+          setExpandedPriorYears((prev) => {
+            const next = new Set(prev);
+            for (const yb of groupedByYear.slice(1)) {
+              next.add(yb.year);
+            }
+            return next;
+          });
+        }
+      }
+
+      setMonthToggleOverrides((prev) => {
+        const next = { ...prev };
+        for (const yb of groupedByYear) {
+          for (const m of yb.months) {
+            next[`m:${effectiveYearFilter}:${yb.year}:${m.monthKey}`] = expand;
+          }
+        }
+        return next;
+      });
+      return;
+    }
+
+    // Grouping: 'churches'
+    const applyFn = hasSearchQuery ? setSearchFoldOverrides : setMonthToggleOverrides;
+    applyFn((prev) => {
+      const next = { ...prev };
+      for (const grp of groupedByChurch) {
+        for (const m of grp.monthBuckets) {
+          next[`c:${effectiveYearFilter}:${grp.key}:${m.monthKey}`] = expand;
+        }
+      }
+      return next;
+    });
   }
 
   async function fetchInvoiceLines(inv: InvoiceRecord) {
@@ -1444,7 +1555,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               ) : null}
             </div>
 
-            <div style={{ position: 'relative', width: 250 }}>
+            <div style={{ position: 'relative', width: 286, maxWidth: '100%' }}>
               <Search
                 size={14}
                 style={{
@@ -1504,26 +1615,53 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 <div />
               )}
 
-              {/* Grouping switch: Pe luni (default) vs Pe biserici */}
-              <div className="segmented" role="group" aria-label="Grupare facturi">
-                <button
-                  type="button"
-                  className={`segmented-btn row ${grouping === 'months' ? 'active' : ''}`}
-                  style={{ gap: 5 }}
-                  onClick={() => setGrouping('months')}
-                >
-                  <Calendar size={13} strokeWidth={1.7} />
-                  Pe luni
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn row ${grouping === 'churches' ? 'active' : ''}`}
-                  style={{ gap: 5 }}
-                  onClick={() => setGrouping('churches')}
-                >
-                  <Building2 size={13} strokeWidth={1.7} />
-                  Pe biserici
-                </button>
+              {/* Expand/Collapse all + Grouping switch */}
+              <div className="toolbar-right-group">
+                {filteredInvoices.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm toolbar-fold-btn"
+                    onClick={toggleAllVisibleMonths}
+                    title={
+                      allVisibleMonthsExpanded
+                        ? 'Restrânge toate grupurile afișate'
+                        : 'Deschide toate grupurile afișate'
+                    }
+                    aria-label={
+                      allVisibleMonthsExpanded
+                        ? 'Restrânge toate grupurile afișate'
+                        : 'Deschide toate grupurile afișate'
+                    }
+                  >
+                    {allVisibleMonthsExpanded ? (
+                      <ChevronsDownUp size={13.5} strokeWidth={1.8} />
+                    ) : (
+                      <ChevronsUpDown size={13.5} strokeWidth={1.8} />
+                    )}
+                    {allVisibleMonthsExpanded ? 'Restrânge toate' : 'Deschide toate'}
+                  </button>
+                ) : null}
+
+                <div className="segmented" role="group" aria-label="Grupare facturi">
+                  <button
+                    type="button"
+                    className={`segmented-btn row ${grouping === 'months' ? 'active' : ''}`}
+                    style={{ gap: 5 }}
+                    onClick={() => setGrouping('months')}
+                  >
+                    <Calendar size={13} strokeWidth={1.7} />
+                    Pe luni
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn row ${grouping === 'churches' ? 'active' : ''}`}
+                    style={{ gap: 5 }}
+                    onClick={() => setGrouping('churches')}
+                  >
+                    <Building2 size={13} strokeWidth={1.7} />
+                    Pe biserici
+                  </button>
+                </div>
               </div>
             </div>
           ) : null}
@@ -1624,36 +1762,71 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
 
               return (
                 <div key={yearBucket.year} className="year-section">
-                  {showYearDivider ? (
-                    <button
-                      type="button"
-                      className={`year-divider-btn ${expanded ? 'expanded' : ''}`}
-                      onClick={() => toggleYearSection(yearBucket.year, yearIdx)}
-                      aria-expanded={expanded}
-                    >
-                      <div className="row" style={{ gap: 8 }}>
-                        {expanded ? (
-                          <ChevronDown size={16} color="var(--text-secondary)" />
-                        ) : (
-                          <ChevronRight size={16} color="var(--text-secondary)" />
-                        )}
-                        <span className="year-title num">{yearBucket.year}</span>
-                        <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                          · <span className="num">{yearBucket.invoiceCount}</span>{' '}
-                          {yearBucket.invoiceCount === 1 ? 'factură' : 'facturi'} ·{' '}
-                          <strong className="num" style={{ color: 'var(--text-primary)' }}>
-                            {formatRon(yearBucket.subtotalBani)}
-                          </strong>
-                        </span>
+                  {showYearDivider ? (() => {
+                    const yearFullyExpanded = isYearFullyExpanded(yearBucket, yearIdx);
+                    const showYearHideToggle = !isFilteredByYear && groupedByYear.length > 1;
+                    return (
+                      <div className={`year-divider-row ${expanded ? 'expanded' : ''}`}>
+                        <button
+                          type="button"
+                          className="year-divider-toggle"
+                          onClick={() => toggleYearSection(yearBucket.year, yearIdx)}
+                          aria-expanded={expanded}
+                        >
+                          {expanded ? (
+                            <ChevronDown size={16} color="var(--text-secondary)" />
+                          ) : (
+                            <ChevronRight size={16} color="var(--text-secondary)" />
+                          )}
+                          <span className="year-title num">{yearBucket.year}</span>
+                          <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                            · <span className="num">{yearBucket.invoiceCount}</span>{' '}
+                            {yearBucket.invoiceCount === 1 ? 'factură' : 'facturi'} ·{' '}
+                            <strong className="num" style={{ color: 'var(--text-primary)' }}>
+                              {formatRon(yearBucket.subtotalBani)}
+                            </strong>
+                          </span>
+                        </button>
+
+                        <div className="year-divider-actions">
+                          <button
+                            type="button"
+                            className={`year-action-pill ${yearFullyExpanded ? 'muted' : 'primary'}`}
+                            onClick={() =>
+                              setYearMonthsExpanded(yearBucket, yearIdx, !yearFullyExpanded)
+                            }
+                            aria-label={
+                              yearFullyExpanded
+                                ? `Restrânge lunile din ${yearBucket.year}`
+                                : `Deschide tot anul ${yearBucket.year}`
+                            }
+                          >
+                            {yearFullyExpanded ? (
+                              <ChevronsDownUp size={12} strokeWidth={1.9} />
+                            ) : (
+                              <ChevronsUpDown size={12} strokeWidth={1.9} />
+                            )}
+                            {yearFullyExpanded ? 'Restrânge lunile' : 'Deschide tot anul'}
+                          </button>
+
+                          {showYearHideToggle ? (
+                            <button
+                              type="button"
+                              className="year-action-pill muted"
+                              onClick={() => toggleYearSection(yearBucket.year, yearIdx)}
+                              aria-label={
+                                expanded
+                                  ? `Ascunde anul ${yearBucket.year}`
+                                  : `Arată anul ${yearBucket.year}`
+                              }
+                            >
+                              {expanded ? 'Ascunde' : 'Arată'}
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
-                      <span
-                        className="pill pill-neutral"
-                        style={{ fontSize: 11.5, fontWeight: 500 }}
-                      >
-                        {expanded ? 'Ascunde' : 'Arată'}
-                      </span>
-                    </button>
-                  ) : null}
+                    );
+                  })() : null}
 
                   {expanded ? (
                     <div className="col" style={{ gap: 10 }}>

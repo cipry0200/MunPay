@@ -363,6 +363,39 @@ describe('Browser discovery, policy classification, and PID lock cleanup', () =>
     await handle.terminate();
   });
 
+  it('activates the spawned browser OS window via handle.bringToFront() while alive and skips after terminate()', async () => {
+    const userDataDir = makeTempDir('activate-window');
+    const activatedPids: number[] = [];
+    const supervisor = new BrowserSessionSupervisor({
+      userDataDir,
+      terminateGraceMs: 50,
+      discoverOptions: {
+        platform: 'darwin',
+        fileExists: (p) => p.includes('Google Chrome')
+      },
+      reservePort: async () => 53456,
+      spawnStockProcess: () => ({ pid: 666666 }),
+      isProcessAlive: (pid) => pid === 666666,
+      killProcessTree: vi.fn(),
+      activateProcessWindow: async (pid) => {
+        activatedPids.push(pid);
+        return true;
+      },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ Browser: 'Chrome/138' }), { status: 200 })) as typeof fetch
+    });
+
+    const handle = await supervisor.launchCleanStockBrowser('muntenia-portal', {
+      initialUrl: 'https://muntenia.e-utilitati.ro/'
+    });
+    await handle.bringToFront?.();
+    expect(activatedPids).toEqual([666666]);
+
+    await handle.terminate();
+    await handle.bringToFront?.();
+    expect(activatedPids).toEqual([666666]);
+  });
+
   it.skipIf(process.platform === 'win32')('reclaims orphan isolated Chrome referenced by SingletonLock symlink before launching clean stock Chrome', async () => {
     const userDataDir = makeTempDir('orphan-george');
     const profileDir = join(userDataDir, 'browser-profiles', 'george-bcr');

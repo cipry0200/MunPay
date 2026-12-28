@@ -806,3 +806,38 @@ export interface MonthlyCommunityReport {
     unpaidBani: string;
   };
 }
+
+export type PortalHistoryScope = 'all' | 'current_year' | 'last_12_months';
+
+export interface PortalHistoryImportPreview {
+  scope: PortalHistoryScope;
+  totalPaidOnPortal: number;
+  alreadyInHistoryCount: number;
+  newToImportCount: number;
+  withProofBlobCount: number;
+  withoutProofBlobCount: number;
+  downloadableMissingLocalCount: number;
+  totalAmountBani: string;
+  churchesCount: number;
+  oldestIssueDate: string | null;
+  newestIssueDate: string | null;
+}
+
+export interface PortalHistoryImportProgressEvent {
+  stage: 'linking' | 'downloading' | 'done';
+  current: number;
+  total: number;
+  downloadedCount: number;
+  failedDownloadCount: number;
+  messageRo: string;
+}
+
+export interface PortalHistoryImportResult {
+  scope: PortalHistoryScope;
+  importedCount: number;
+  alreadyExistedCount: number;
+  downloadedLocalPdfCount: number;
+  downloadFailedCount: number;
+  skippedDownloadNoBlobCount: number;
+  downloadWarnings: string[];
+}

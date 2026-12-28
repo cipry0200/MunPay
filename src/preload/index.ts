@@ -3,6 +3,7 @@ import { IPC_CHANNELS, type WindowApi } from '../shared/ipc-contracts';
 import type {
   BatchRunProgress,
   DashboardSnapshot,
+  PortalHistoryImportProgressEvent,
   StatementImportProgressEvent,
   SyncProgressEvent,
   WhatsAppSessionStatus
@@ -97,6 +98,10 @@ const api: WindowApi = {
   previewStatementCsvImport: () => ipcRenderer.invoke(IPC_CHANNELS.importPreviewStatementCsv),
   commitStatementCsvImport: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.importCommitStatementCsv, input),
+  previewPortalHistoryImport: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importPreviewPortalHistory, input ?? {}),
+  commitPortalHistoryImport: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importCommitPortalHistory, input),
   generateCommunityReport: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.reportsGenerate, input ?? {}),
   exportCommunityReportCsv: (input) =>
@@ -122,6 +127,11 @@ const api: WindowApi = {
     subscribe<WhatsAppSessionStatus>(IPC_CHANNELS.eventWhatsAppStatus, listener),
   onCloseGuardRequested: (listener) =>
     subscribe<{ reasonRo: string }>(IPC_CHANNELS.eventCloseGuardRequested, listener),
+  onPortalHistoryImportProgress: (listener) =>
+    subscribe<PortalHistoryImportProgressEvent>(
+      IPC_CHANNELS.eventPortalHistoryImportProgress,
+      listener
+    ),
   onImportProgress: (listener) =>
     subscribe<StatementImportProgressEvent>(IPC_CHANNELS.importProgress, listener)
 };

@@ -1743,6 +1743,13 @@ describe('MunteniaEUtilitatiAdapter — 302 remember_web persistence & fast Turn
     const detachClose = vi.fn(async () => undefined);
     const terminate = vi.fn(async () => undefined);
     const rememberCheck = vi.fn(async () => undefined);
+    const callOrder: string[] = [];
+    const bringToFront = vi.fn(async () => {
+      callOrder.push('bringToFront');
+    });
+    detachClose.mockImplementation(async () => {
+      callOrder.push('detachClose');
+    });
     let polled = 0;
 
     const handle: CleanStockBrowserHandle = {
@@ -1811,6 +1818,7 @@ describe('MunteniaEUtilitatiAdapter — 302 remember_web persistence & fast Turn
           }
         ];
       }),
+      bringToFront,
       isAlive: () => true,
       terminate
     };
@@ -1834,6 +1842,9 @@ describe('MunteniaEUtilitatiAdapter — 302 remember_web persistence & fast Turn
 
     await adapter.syncAll(SAMPLE_PORTAL_ACCOUNT, 'secret');
     expect(rememberCheck).toHaveBeenCalledTimes(1);
+    expect(bringToFront).toHaveBeenCalled();
+    expect(callOrder.indexOf('bringToFront')).toBeGreaterThanOrEqual(0);
+    expect(callOrder.indexOf('bringToFront')).toBeLessThan(callOrder.indexOf('detachClose'));
     expect(submitClick).not.toHaveBeenCalled();
     expect(detachClose).toHaveBeenCalledTimes(2);
     expect(terminate).toHaveBeenCalledTimes(1);
@@ -1917,6 +1928,7 @@ describe('MunteniaEUtilitatiAdapter — 302 remember_web persistence & fast Turn
           }
         ];
       }),
+      bringToFront: undefined,
       isAlive: () => true,
       terminate
     };

@@ -76,6 +76,21 @@ function getBillingMonthKey(tr: PaymentTransfer): string {
   return /^\d{4}-\d{2}$/.test(fallback) ? fallback : '0000-00';
 }
 
+function getTransferSortKey(tr: PaymentTransfer): string {
+  if (tr.bankConfirmedAt && /^\d{4}-\d{2}-\d{2}/.test(tr.bankConfirmedAt.trim())) {
+    return tr.bankConfirmedAt.trim().slice(0, 10);
+  }
+  if (tr.issueDate && /^\d{4}-\d{2}-\d{2}/.test(tr.issueDate.trim())) {
+    return tr.issueDate.trim().slice(0, 10);
+  }
+  return tr.createdAt.slice(0, 10);
+}
+
+function formatOpReference(raw: string): string {
+  const cleaned = raw.trim();
+  return /^OP\b/i.test(cleaned) ? cleaned : `OP ${cleaned}`;
+}
+
 const PDF_RECOVERABLE_STATUSES: ReadonlySet<PaymentTransfer['status']> = new Set([
   'PDF_VERIFIED',
   'PARTIAL_FAILED_PORTAL',
@@ -243,6 +258,8 @@ const TransferHistoryRow = memo<TransferHistoryRowProps>(({
                       : formatRoDateTime(tr.bankConfirmedAt)}
                   </span>
                 </>
+              ) : tr.proofSource === 'portal_existing' ? (
+                <span>Achitată pe portal</span>
               ) : (
                 <span>Data plății necunoscută</span>
               )}
@@ -347,7 +364,7 @@ const TransferHistoryRow = memo<TransferHistoryRowProps>(({
             )
           ) : null}
 
-          {isCompleted && !isPersonal ? (
+          {isCompleted && !isPersonal && tr.proofSource !== 'portal_existing' ? (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -419,6 +436,8 @@ const TransferHistoryRow = memo<TransferHistoryRowProps>(({
                 {getProofSourceLabel(tr.proofSource)}
                 {tr.bankOrderId ? (
                   <span className="mono"> · {tr.bankOrderId}</span>
+                ) : tr.bankPrintedReference ? (
+                  <span className="mono"> · {formatOpReference(tr.bankPrintedReference)}</span>
                 ) : null}
                 {tr.bankStatusEvidence === 'executed' || tr.bankStatusEvidence === 'registered' ? (
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
@@ -518,6 +537,18 @@ const TransferHistoryRow = memo<TransferHistoryRowProps>(({
               </button>
             ) : null}
 
+            {isCompleted && !isPersonal && tr.proofSource === 'portal_existing' ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={isBusy}
+                onClick={() => void onSendWhatsAppForTransfer(tr, { explicitManualSend: true })}
+              >
+                <MessageSquare size={13} />
+                Trimite dovada pe WhatsApp
+              </button>
+            ) : null}
+
             {canDelete ? (
               <button
                 type="button"
@@ -557,6 +588,8 @@ interface IstoricDoveziScreenProps {
   onMarkCompletedWithoutWhatsApp: (transferId: string) => Promise<void>;
   onRecoverMissingPdf: (transfer: PaymentTransfer) => void;
   onOpenBatchImport?: () => void;
+  onOpenPortalHistoryImport?: () => void;
+  importablePortalPaidCount?: number;
   onOpenReportModal?: () => void;
 }
 
@@ -576,6 +609,8 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
   onMarkCompletedWithoutWhatsApp,
   onRecoverMissingPdf,
   onOpenBatchImport,
+  onOpenPortalHistoryImport,
+  importablePortalPaidCount = 0,
   onOpenReportModal
 }) => {
   const [search, setSearch] = useState('');
@@ -681,17 +716,25 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
   }, [transfers, hasSearchQuery]);
 
   const filtered = useMemo(() => {
-    return transfers.filter((tr) => {
-      if (!showFailedAttempts && isFailedAttemptStatus(tr.status)) return false;
-      if (churchFilter !== 'all' && churchKeyById.get(tr.id) !== churchFilter) return false;
-      if (monthFilter !== 'all' && billingMonthById.get(tr.id) !== monthFilter) return false;
-      if (!hasSearchQuery || !transferHaystacks) return true;
-      const hay = transferHaystacks.get(tr.id) ?? '';
-      return (
-        matchesSearchTokens(hay, searchTokens) ||
-        matchesParsedMoney(tr.amountBani, moneyCriteria)
-      );
-    });
+    return transfers
+      .filter((tr) => {
+        if (!showFailedAttempts && isFailedAttemptStatus(tr.status)) return false;
+        if (churchFilter !== 'all' && churchKeyById.get(tr.id) !== churchFilter) return false;
+        if (monthFilter !== 'all' && billingMonthById.get(tr.id) !== monthFilter) return false;
+        if (!hasSearchQuery || !transferHaystacks) return true;
+        const hay = transferHaystacks.get(tr.id) ?? '';
+        return (
+          matchesSearchTokens(hay, searchTokens) ||
+          matchesParsedMoney(tr.amountBani, moneyCriteria)
+        );
+      })
+      .sort((a, b) => {
+        const primaryDiff = getTransferSortKey(b).localeCompare(getTransferSortKey(a));
+        if (primaryDiff !== 0) return primaryDiff;
+        const issueDiff = (b.issueDate || '').localeCompare(a.issueDate || '');
+        if (issueDiff !== 0) return issueDiff;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
   }, [
     transfers,
     showFailedAttempts,
@@ -733,6 +776,16 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
             </p>
           </div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            {onOpenPortalHistoryImport ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onOpenPortalHistoryImport}
+              >
+                <CloudDownload size={14} />
+                Importă din platformă
+              </button>
+            ) : null}
             {onOpenBatchImport ? (
               <button
                 type="button"
@@ -892,6 +945,18 @@ export const IstoricDoveziScreen: React.FC<IstoricDoveziScreenProps> = ({
                   ? 'Nu există plăți finalizate în acest filtru. Poți afișa încercările eșuate din bara de mai sus.'
                   : 'După prima plată asistată sau dovadă atașată manual, fiecare confirmare PDF va apărea aici, gata de deschis oricând.'}
               </p>
+              {onOpenPortalHistoryImport && importablePortalPaidCount > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ marginTop: 10 }}
+                  onClick={onOpenPortalHistoryImport}
+                >
+                  <CloudDownload size={14} />
+                  Importă din platformă ({importablePortalPaidCount}{' '}
+                  {importablePortalPaidCount === 1 ? 'plată găsită' : 'plăți găsite'})
+                </button>
+              ) : null}
             </div>
           )
         ) : (

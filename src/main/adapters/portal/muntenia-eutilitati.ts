@@ -1399,6 +1399,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
         }
 
         await page.bringToFront().catch(() => undefined);
+        await handle.bringToFront?.().catch(() => undefined);
 
         const hasTurnstile =
           (await page.locator(portal.turnstileContainer).count().catch(() => 0)) > 0 ||
@@ -1410,6 +1411,7 @@ export class MunteniaEUtilitatiAdapter implements IPortalAdapter {
         // detach CDP immediately so verification runs cleanly in unmodified stock Chrome.
         if (hasTurnstile && typeof (page as { evaluate?: unknown }).evaluate === 'function') {
           await injectPortalLoginBanner(page);
+          await handle.bringToFront?.().catch(() => undefined);
         }
 
         if (!hasTurnstile) {

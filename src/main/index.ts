@@ -34,6 +34,7 @@ import {
   DiagnosticRedactor,
   PaymentOrchestrator,
   PdfVerifier,
+  PortalHistoryImporter,
   ProofRetentionService,
   ReportsService
 } from './core';
@@ -407,6 +408,14 @@ if (gotLock) {
       onAudit: (level, msg) => redactor.record('retention', level, msg)
     });
 
+    const portalHistoryImporter = new PortalHistoryImporter({
+      ledger,
+      archiveFs,
+      portalAdapter,
+      vault,
+      onAudit: (level, msg) => redactor.record('import', level, msg)
+    });
+
     try {
       archiveFs.cleanupProofCache();
       proofRetention.reorganizeLegacyArchivedProofs();
@@ -468,6 +477,7 @@ if (gotLock) {
       whatsappMessenger,
       orchestrator,
       batchImporter,
+      portalHistoryImporter,
       reportsService,
       proofRetention,
       redactor,

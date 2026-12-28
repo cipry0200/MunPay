@@ -46,10 +46,15 @@ import {
 import { GeorgeIdHelpDisclosure } from '../src/renderer/src/components/GeorgeIdHelpDisclosure';
 import { PortalLoginHelpDisclosure } from '../src/renderer/src/components/PortalLoginHelpDisclosure';
 import { SafetyCard } from '../src/renderer/src/components/SafetyCard';
+import { FacturiScreen } from '../src/renderer/src/screens/FacturiScreen';
 import { IstoricDoveziScreen } from '../src/renderer/src/screens/IstoricDoveziScreen';
+import { OnboardingSheet } from '../src/renderer/src/screens/OnboardingSheet';
 import { MUNTENIA_CONFERENCE_BENEFICIARY, MUNTENIA_CONFERENCE_IBAN } from '../src/shared/iban';
 import type {
+  AppSettings,
   ChurchLocation,
+  DashboardSnapshot,
+  InvoiceRecord,
   PaymentTransfer,
   PortalAccount,
   PreparedPaymentPreview
@@ -1509,5 +1514,196 @@ describe('8. PortalLoginHelpDisclosure interactive walkthrough SSR checks', () =
     expect(html).toContain('exemplu@muntenia.ro');
     expect(html).toContain('portal-mini-browser');
     expect(html).not.toMatch(/\bRO\d{2}[A-Z0-9]{10,}\b/);
+  });
+});
+
+describe('9. FacturiScreen expand/collapse all & OnboardingSheet Step 2 SSR checks', () => {
+  it('renders global and per-year expand/collapse controls in FacturiScreen with zero nested buttons', () => {
+    const makeSynthInvoice = (
+      id: string,
+      consumptionId: string,
+      locationName: string,
+      providerName: string,
+      invoiceNumber: string,
+      issueDate: string,
+      dueDate: string,
+      remainingBani: string
+    ): InvoiceRecord => ({
+      id,
+      portalAccountId: 'acc_synth',
+      consumptionId,
+      invoiceId: id,
+      locationName,
+      providerName,
+      cif: 'RO123456',
+      invoiceNumber,
+      referintaConferinta: `${providerName}/01/${invoiceNumber}`,
+      issueDate,
+      dueDate,
+      sumaBani: remainingBani,
+      paidAmountBani: '0',
+      remainingBani,
+      currencyId: 'RON',
+      paidFlag: false,
+      paymentStatus: 0,
+      isPaid: false,
+      documentsBlobId: null,
+      hasAttachment: false,
+      opNumber: null,
+      opDate: null,
+      classification: 'PAYABLE',
+      blockingReason: null,
+      sharedSiblingLocations: [],
+      offsettingPairInvoiceIds: [],
+      destinationIban: SYNTH_DEST_IBAN,
+      payEnabled: true,
+      activeTransferId: null,
+      activeTransferStatus: null,
+      isHidden: false,
+      hiddenReason: null,
+      hiddenAt: null,
+      updatedAt: '2026-12-28T10:00:00.000Z'
+    });
+
+    const sampleInvoices: InvoiceRecord[] = [
+      makeSynthInvoice('1001', 'loc_1', 'Biserica Nord', 'ENGIE EXEMPLU SA', 'INV-2026-012', '2026-12-10', '2027-01-10', '15000'),
+      makeSynthInvoice('1002', 'loc_1', 'Biserica Nord', 'PPC EXEMPLU SA', 'INV-2026-011', '2026-11-10', '2026-12-10', '9500'),
+      makeSynthInvoice('1003', 'loc_2', 'Biserica Sud', 'APA EXEMPLU SA', 'INV-2026-005', '2026-05-10', '2026-06-10', '22000'),
+      makeSynthInvoice('999', 'loc_2', 'Biserica Sud', 'ENGIE EXEMPLU SA', 'INV-2025-012', '2025-12-10', '2026-01-10', '12000')
+    ];
+
+    const snapshot: DashboardSnapshot = {
+      portalAccounts: [
+        {
+          id: 'acc_synth',
+          label: 'District Test',
+          email: 'exemplu@muntenia.ro',
+          kind: 'church',
+          hasStoredPassword: true,
+          lastSyncAt: '2026-12-28T10:00:00.000Z',
+          lastAnafSyncAt: '2026-12-28T09:00:00.000Z'
+        }
+      ],
+      locations: [],
+      invoices: sampleInvoices,
+      attentionItems: [],
+      totalPayableBani: '58500',
+      totalDashboardBalanceBani: '58500',
+      allBalancesReconciled: true,
+      truncatedLocationIds: [],
+      lastAnafSyncAt: '2026-12-28T09:00:00.000Z',
+      lastLocalSyncAt: '2026-12-28T10:00:00.000Z',
+      needsKeychainReauth: false,
+      hasCompletedOnboarding: true
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        snapshot,
+        syncing: false,
+        syncProgress: null,
+        busyTransferId: null,
+        isDemoMode: true,
+        onSync: async () => {},
+        onStartPaySelected: () => {},
+        onOpenManualAttach: () => {},
+        onOpenPortalAlreadyPaidCashierOnly: () => {},
+        onLoadInvoiceLines: async () => [],
+        onAutoReconcile: () => {},
+        onResumePartial: () => {},
+        onManualResolve: async () => {},
+        onPickProofFile: async () => null,
+        onGoToSettings: () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+
+    expect(html).toContain('Deschide toate');
+    expect(html).toContain('Deschide tot anul');
+    expect(html).toContain('year-divider-row');
+    expect(html).toContain('year-divider-toggle');
+    expect(html).toContain('year-divider-actions');
+    expect(html).not.toContain('<button[^>]*year-divider-btn');
+    // Guard against nested <button> inside <button>
+    expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>).)*<button\b/s);
+  });
+
+  it('renders OnboardingSheet Step 2 with Apple-Settings location cards and clean select controls', () => {
+    const locations: ChurchLocation[] = [
+      {
+        portalAccountId: 'acc_synth',
+        consumptionId: 'loc_1',
+        name: 'Biserica Nord Exemplu',
+        iban: SYNTH_DEST_IBAN,
+        payEnabled: true,
+        payOpEnabled: true,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        rule: 'BANK_TRANSFER',
+        cashierName: 'Fr. Andrei Test',
+        cashierPhone: '0740123456',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        lastSyncAt: '2026-12-28T10:00:00.000Z'
+      },
+      {
+        portalAccountId: 'acc_synth',
+        consumptionId: 'loc_2',
+        name: 'Locuință Personală Exemplu',
+        iban: null,
+        payEnabled: false,
+        payOpEnabled: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        rule: 'PERSONAL_NO_CASHIER',
+        cashierName: '',
+        cashierPhone: '',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        lastSyncAt: '2026-12-28T10:00:00.000Z'
+      }
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(OnboardingSheet, {
+        locations,
+        initialStep: 2,
+        settings: {
+          onboardingCompleted: false,
+          whatsappMode: 'safe_clipboard',
+          whatsappTosAccepted: false,
+          georgeUserIdHint: null,
+          hasStoredGeorgeUserId: false,
+          browserPathOverride: null,
+          theme: 'dark',
+          postRestoreSyncRequired: false,
+          postRestoreSyncReasonRo: null,
+          autoCleanupEnabled: true,
+          proofRetentionDays: 30,
+          lastProofCleanupAt: null,
+          lastProofCleanupDeletedCount: 0,
+          proofArchiveDir: '/tmp/synth-archive'
+        } as AppSettings,
+        syncProgress: null,
+        onSavePortalAndSync: async () => {},
+        onUpdateLocation: async () => {},
+        onSaveBankAndWhatsApp: async () => {},
+        onComplete: async () => {},
+        onEnterDemoMode: () => {}
+      })
+    );
+
+    expect(html).toContain('2. Biserici și Casieri');
+    expect(html).toContain('onboard-loc-card');
+    expect(html).toContain('onboard-loc-select');
+    expect(html).toContain('onboard-loc-grid');
+    expect(html).toContain('onboard-loc-addressing');
+    expect(html).toContain('2 locații');
+    expect(html).toContain('Biserica Nord Exemplu');
+    expect(html).toContain('Locuință Personală Exemplu');
+    expect(html).toContain('Per-tu (Salut!)');
+    expect(html).toContain('Politețe (Bună ziua!)');
   });
 });

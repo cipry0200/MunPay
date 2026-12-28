@@ -5,6 +5,8 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  Home,
+  Info,
   Lock,
   MessageSquare,
   RefreshCw,
@@ -51,6 +53,7 @@ interface OnboardingSheetProps {
   }) => Promise<void>;
   onComplete: () => Promise<void>;
   onEnterDemoMode: () => void;
+  initialStep?: 1 | 2 | 3 | 4;
 }
 
 export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
@@ -61,9 +64,10 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
   onUpdateLocation,
   onSaveBankAndWhatsApp,
   onComplete,
-  onEnterDemoMode
+  onEnterDemoMode,
+  initialStep = 1
 }) => {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(initialStep);
   const sheetBodyRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -373,14 +377,21 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
           {/* STEP 2: Churches & Cashiers */}
           {step === 2 ? (
             <div className="col" style={{ gap: 14 }}>
-              <div>
-                <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>
-                  2. Biserici și Casieri
-                </h2>
-                <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                  Asociază fiecărei biserici numele casierului și numărul WhatsApp. Poți modifica
-                  oricând aceste date din Setări.
-                </p>
+              <div className="onboard-step-header">
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>
+                    2. Biserici și Casieri
+                  </h2>
+                  <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                    Asociază fiecărei biserici numele casierului și numărul WhatsApp. Poți modifica
+                    oricând aceste date din Setări.
+                  </p>
+                </div>
+                {locations.length > 0 ? (
+                  <span className="onboard-count-pill num">
+                    {locations.length} {locations.length === 1 ? 'locație' : 'locații'}
+                  </span>
+                ) : null}
               </div>
 
               {locations.length === 0 ? (
@@ -395,17 +406,42 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="col" style={{ gap: 10 }}>
+                <div className="onboard-loc-list">
                   {locations.map((loc) => {
                     const draft = getLocDraft(loc);
+                    const ruleMeta = getLocationRuleMeta(draft.rule);
                     const isPersonal = draft.rule === 'PERSONAL_NO_CASHIER';
+                    const isSpecialNonPersonal = !isPersonal && draft.rule !== 'BANK_TRANSFER';
                     return (
-                      <div key={`${loc.portalAccountId}:${loc.consumptionId}`} className="card card-padded col" style={{ gap: 11 }}>
-                        <div className="row-between" style={{ flexWrap: 'wrap' }}>
-                          <div style={{ fontWeight: 600, fontSize: 14.5 }}>{loc.name}</div>
+                      <div
+                        key={`${loc.portalAccountId}:${loc.consumptionId}`}
+                        className="onboard-loc-card"
+                      >
+                        <div className="onboard-loc-header">
+                          <div className="onboard-loc-identity">
+                            <div
+                              className={`onboard-loc-icon ${isPersonal ? 'personal' : ''}`}
+                              aria-hidden="true"
+                            >
+                              {isPersonal ? (
+                                <Home size={16} strokeWidth={1.8} />
+                              ) : (
+                                <Building2 size={16} strokeWidth={1.8} />
+                              )}
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                              <div className="onboard-loc-title">{loc.name}</div>
+                              <div className="onboard-loc-subtitle">
+                                {draft.rule === 'BANK_TRANSFER'
+                                  ? 'Plată bancară și mesaj casier'
+                                  : ruleMeta.shortLabel}
+                              </div>
+                            </div>
+                          </div>
+
                           <select
-                            className="select"
-                            style={{ width: 'auto', height: 30, fontSize: 12.5 }}
+                            className="select onboard-loc-select"
+                            aria-label={`Regulă de plată pentru ${loc.name}`}
                             value={draft.rule}
                             onChange={(e) =>
                               patchLocDraft(loc, { rule: e.target.value as LocationRule })
@@ -418,64 +454,80 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
                           </select>
                         </div>
 
-                        {!isPersonal ? (
-                          <div className="grid-2">
-                            <div className="field">
-                              <label className="field-label">Nume casier</label>
-                              <input
-                                type="text"
-                                className="input"
-                                value={draft.cashierName}
-                                onChange={(e) =>
-                                  patchLocDraft(loc, { cashierName: e.target.value })
-                                }
-                                placeholder="Ex: Fr. Mihai"
-                              />
-                            </div>
-                            <div className="field">
-                              <label className="field-label">Telefon WhatsApp</label>
-                              <input
-                                type="tel"
-                                className="input num"
-                                value={draft.cashierPhone}
-                                onChange={(e) =>
-                                  patchLocDraft(loc, { cashierPhone: e.target.value })
-                                }
-                                placeholder="0740 123 456"
-                              />
-                            </div>
+                        {isPersonal ? (
+                          <div className="onboard-loc-note">
+                            <Info
+                              size={15}
+                              color="var(--text-tertiary)"
+                              style={{ marginTop: 2, flexShrink: 0 }}
+                            />
+                            <span>{ruleMeta.description}</span>
                           </div>
                         ) : (
-                          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                            {getLocationRuleMeta(draft.rule).description}
-                          </div>
-                        )}
+                          <div className="onboard-loc-body">
+                            {isSpecialNonPersonal ? (
+                              <div className="onboard-loc-note-inline">
+                                <Info
+                                  size={14}
+                                  color="var(--text-tertiary)"
+                                  style={{ marginTop: 2, flexShrink: 0 }}
+                                />
+                                <span>{ruleMeta.description}</span>
+                              </div>
+                            ) : null}
 
-                        {!isPersonal ? (
-                          <div className="row" style={{ gap: 10 }}>
-                            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                              Adresare în mesaj:
-                            </span>
-                            <div className="segmented">
-                              <button
-                                type="button"
-                                className={`segmented-btn ${draft.formality === 'tu' ? 'active' : ''}`}
-                                onClick={() => patchLocDraft(loc, { formality: 'tu' })}
-                              >
-                                Per-tu (Salut!)
-                              </button>
-                              <button
-                                type="button"
-                                className={`segmented-btn ${
-                                  draft.formality === 'dumneavoastra' ? 'active' : ''
-                                }`}
-                                onClick={() => patchLocDraft(loc, { formality: 'dumneavoastra' })}
-                              >
-                                Politețe (Bună ziua!)
-                              </button>
+                            <div className="onboard-loc-grid">
+                              <div className="field">
+                                <label className="field-label">Nume casier</label>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  value={draft.cashierName}
+                                  onChange={(e) =>
+                                    patchLocDraft(loc, { cashierName: e.target.value })
+                                  }
+                                  placeholder="Ex: Fr. Mihai"
+                                />
+                              </div>
+                              <div className="field">
+                                <label className="field-label">Telefon WhatsApp</label>
+                                <input
+                                  type="tel"
+                                  className="input num"
+                                  value={draft.cashierPhone}
+                                  onChange={(e) =>
+                                    patchLocDraft(loc, { cashierPhone: e.target.value })
+                                  }
+                                  placeholder="0740 123 456"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="onboard-loc-addressing">
+                              <span className="onboard-loc-addressing-label">
+                                Adresare în mesaj
+                              </span>
+                              <div className="segmented" role="group" aria-label={`Adresare pentru ${loc.name}`}>
+                                <button
+                                  type="button"
+                                  className={`segmented-btn ${draft.formality === 'tu' ? 'active' : ''}`}
+                                  onClick={() => patchLocDraft(loc, { formality: 'tu' })}
+                                >
+                                  Per-tu (Salut!)
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`segmented-btn ${
+                                    draft.formality === 'dumneavoastra' ? 'active' : ''
+                                  }`}
+                                  onClick={() => patchLocDraft(loc, { formality: 'dumneavoastra' })}
+                                >
+                                  Politețe (Bună ziua!)
+                                </button>
+                              </div>
                             </div>
                           </div>
-                        ) : null}
+                        )}
                       </div>
                     );
                   })}

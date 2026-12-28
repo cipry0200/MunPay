@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Info, Sparkles, X } from 'lucide-react';
 import { toBucharestDateKey } from '@shared/date-ro';
+import { NON_LOCKING_STATUSES } from '@shared/fsm';
+import { MUNTENIA_CONFERENCE_BENEFICIARY, MUNTENIA_CONFERENCE_IBAN } from '@shared/iban';
 import { baniToString, formatRon, stringToBani } from '@shared/money';
 import { normalizeRoPhone, toWaDigits } from '@shared/phone';
 import { DEFAULT_TEMPLATES, renderTemplate } from '@shared/templates';
@@ -26,6 +28,10 @@ import type {
   MonthlyCommunityReport,
   PaymentTransfer,
   PortalAccountKind,
+  PortalHistoryImportPreview,
+  PortalHistoryImportProgressEvent,
+  PortalHistoryImportResult,
+  PortalHistoryScope,
   PreparedPaymentPreview,
   ReconciliationItem,
   ReportDateAxis,
@@ -42,6 +48,7 @@ import type {
 import { BackupModal } from './components/BackupModal';
 import { BatchImportModal } from './components/BatchImportModal';
 import { CloseGuardModal } from './components/CloseGuardModal';
+import { PortalHistoryImportModal } from './components/PortalHistoryImportModal';
 import { RaportModal } from './components/RaportModal';
 import { RecoverProofModal } from './components/RecoverProofModal';
 import { SolicitaSumaModal } from './components/SolicitaSumaModal';
@@ -187,6 +194,9 @@ export const App: React.FC = () => {
   const [backupModalMode, setBackupModalMode] = useState<'export' | 'import' | null>(null);
   const [recoverProofTransfer, setRecoverProofTransfer] = useState<PaymentTransfer | null>(null);
   const [batchImportOpen, setBatchImportOpen] = useState(false);
+  const [portalHistoryImportOpen, setPortalHistoryImportOpen] = useState(false);
+  const [portalHistoryProgress, setPortalHistoryProgress] =
+    useState<PortalHistoryImportProgressEvent | null>(null);
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [solicitaSumaInvoice, setSolicitaSumaInvoice] = useState<InvoiceRecord | null>(null);
   const [cashierRequestLog, setCashierRequestLog] = useState<Record<string, string>>(() => {
@@ -216,6 +226,26 @@ export const App: React.FC = () => {
   const transfers = isDemoMode ? demoBundle.transfers : realTransfers;
   const sourceAccounts = isDemoMode ? demoBundle.sourceAccounts : realSourceAccounts;
   const browserStatus = isDemoMode ? demoBundle.browserStatus : realBrowserStatus;
+
+  const importablePortalPaidCount = useMemo(() => {
+    const activeKeys = new Set<string>();
+    for (const tr of transfers) {
+      if (!(NON_LOCKING_STATUSES as readonly string[]).includes(tr.status)) {
+        activeKeys.add(`${tr.portalAccountId}:${tr.consumptionId}:${tr.invoiceId}`);
+      }
+    }
+    let count = 0;
+    for (const inv of snapshot.invoices) {
+      if (!inv.isPaid || inv.isHidden) continue;
+      const paid = stringToBani(inv.paidAmountBani);
+      const suma = stringToBani(inv.sumaBani);
+      if (paid <= 0n && suma <= 0n) continue;
+      if (!activeKeys.has(`${inv.portalAccountId}:${inv.consumptionId}:${inv.invoiceId}`)) {
+        count++;
+      }
+    }
+    return count;
+  }, [snapshot.invoices, transfers]);
 
   const realSnapshotRef = useRef<DashboardSnapshot>(realSnapshot);
   realSnapshotRef.current = realSnapshot;
@@ -474,6 +504,17 @@ export const App: React.FC = () => {
     const unsubClose = window.api.onCloseGuardRequested((payload) => {
       setCloseGuardReason(payload.reasonRo);
     });
+    const unsubPortalHistory =
+      typeof window.api.onPortalHistoryImportProgress === 'function'
+        ? window.api.onPortalHistoryImportProgress((evt) => {
+            setPortalHistoryProgress(evt);
+            if (evt.stage === 'done') {
+              window.setTimeout(() => {
+                setPortalHistoryProgress((cur) => (cur?.stage === 'done' ? null : cur));
+              }, 700);
+            }
+          })
+        : () => undefined;
 
     return () => {
       unsubDashboard();
@@ -482,6 +523,7 @@ export const App: React.FC = () => {
       unsubBatch();
       unsubWa();
       unsubClose();
+      unsubPortalHistory();
     };
   }, [buildCompletedRealBatchSheet, getRefreshController, refreshRealState]);
 
@@ -489,6 +531,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key !== 'Escape') return;
+      if (portalHistoryImportOpen) {
+        return;
+      }
       if (solicitaSumaInvoice) {
         setSolicitaSumaInvoice(null);
       } else if (reportModalOpen) {
@@ -511,7 +556,8 @@ export const App: React.FC = () => {
     batchImportOpen,
     recoverProofTransfer,
     reportModalOpen,
-    solicitaSumaInvoice
+    solicitaSumaInvoice,
+    portalHistoryImportOpen
   ]);
 
   // ==================== ACTIONS ====================
@@ -2863,6 +2909,8 @@ export const App: React.FC = () => {
             onMarkCompletedWithoutWhatsApp={handleMarkCompletedWithoutWhatsApp}
             onRecoverMissingPdf={(tr) => setRecoverProofTransfer(tr)}
             onOpenBatchImport={() => setBatchImportOpen(true)}
+            onOpenPortalHistoryImport={() => setPortalHistoryImportOpen(true)}
+            importablePortalPaidCount={importablePortalPaidCount}
             onOpenReportModal={() => setReportModalOpen(true)}
           />
         ) : null}
@@ -3150,6 +3198,217 @@ export const App: React.FC = () => {
           onClose={() => {
             setImportProgress(null);
             setBatchImportOpen(false);
+          }}
+        />
+      ) : null}
+
+      {/* Import Paid History from Platform Modal */}
+      {portalHistoryImportOpen ? (
+        <PortalHistoryImportModal
+          localProofRetentionDays={settings.localProofRetentionDays ?? 30}
+          isDemoMode={isDemoMode}
+          progress={portalHistoryProgress}
+          onPreview={async (scope: PortalHistoryScope): Promise<PortalHistoryImportPreview> => {
+            if (!isDemoMode) {
+              return window.api.previewPortalHistoryImport({ scope });
+            }
+            const now = new Date();
+            const cutoffDate = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+            const cutoffYm = `${cutoffDate.getFullYear()}-${String(cutoffDate.getMonth() + 1).padStart(2, '0')}`;
+            const activeMap = new Map<string, PaymentTransfer>();
+            for (const tr of demoBundle.transfers) {
+              if (!(NON_LOCKING_STATUSES as readonly string[]).includes(tr.status)) {
+                activeMap.set(`${tr.portalAccountId}:${tr.consumptionId}:${tr.invoiceId}`, tr);
+              }
+            }
+            let totalPaidOnPortal = 0;
+            let alreadyInHistoryCount = 0;
+            let newToImportCount = 0;
+            let withProofBlobCount = 0;
+            let withoutProofBlobCount = 0;
+            let downloadableMissingLocalCount = 0;
+            let totalAmountBani = 0n;
+            const churches = new Set<string>();
+            let oldestIssueDate: string | null = null;
+            let newestIssueDate: string | null = null;
+
+            for (const inv of demoBundle.snapshot.invoices) {
+              if (!inv.isPaid || inv.isHidden) continue;
+              const paid = stringToBani(inv.paidAmountBani);
+              const suma = stringToBani(inv.sumaBani);
+              const eff = paid > 0n ? paid : suma > 0n ? suma : 0n;
+              if (eff <= 0n) continue;
+              if (scope === 'current_year' && !inv.issueDate.startsWith(`${now.getFullYear()}-`)) {
+                continue;
+              }
+              if (
+                scope === 'last_12_months' &&
+                (!/^\d{4}-\d{2}/.test(inv.issueDate) || inv.issueDate.slice(0, 7) < cutoffYm)
+              ) {
+                continue;
+              }
+              totalPaidOnPortal++;
+              const existing = activeMap.get(`${inv.portalAccountId}:${inv.consumptionId}:${inv.invoiceId}`);
+              if (existing) {
+                alreadyInHistoryCount++;
+                if (
+                  existing.status === 'COMPLETED' &&
+                  existing.proofSource === 'portal_existing' &&
+                  !existing.archivedPdfPath &&
+                  (existing.portalBlobId?.trim() || inv.documentsBlobId?.trim())
+                ) {
+                  downloadableMissingLocalCount++;
+                }
+                continue;
+              }
+              newToImportCount++;
+              if (inv.documentsBlobId?.trim()) {
+                withProofBlobCount++;
+                downloadableMissingLocalCount++;
+              } else {
+                withoutProofBlobCount++;
+              }
+              totalAmountBani += eff;
+              churches.add(`${inv.portalAccountId}:${inv.consumptionId}`);
+              if (/^\d{4}-\d{2}-\d{2}/.test(inv.issueDate)) {
+                const d = inv.issueDate.slice(0, 10);
+                if (!oldestIssueDate || d < oldestIssueDate) oldestIssueDate = d;
+                if (!newestIssueDate || d > newestIssueDate) newestIssueDate = d;
+              }
+            }
+            return {
+              scope,
+              totalPaidOnPortal,
+              alreadyInHistoryCount,
+              newToImportCount,
+              withProofBlobCount,
+              withoutProofBlobCount,
+              downloadableMissingLocalCount,
+              totalAmountBani: baniToString(totalAmountBani),
+              churchesCount: churches.size,
+              oldestIssueDate,
+              newestIssueDate
+            };
+          }}
+          onCommit={async (input): Promise<PortalHistoryImportResult> => {
+            if (!isDemoMode) {
+              const res = await window.api.commitPortalHistoryImport(input);
+              await refreshRealState();
+              showToast(
+                res.downloadedLocalPdfCount > 0
+                  ? `Importate ${res.importedCount} plăți și ${res.downloadedLocalPdfCount} dovezi PDF locale.`
+                  : `Importate ${res.importedCount} plăți în istoric.`,
+                'success'
+              );
+              return res;
+            }
+            const now = new Date();
+            const nowIso = now.toISOString();
+            const cutoffDate = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+            const cutoffYm = `${cutoffDate.getFullYear()}-${String(cutoffDate.getMonth() + 1).padStart(2, '0')}`;
+            let importedCount = 0;
+            let alreadyExistedCount = 0;
+            let downloadedLocalPdfCount = 0;
+            let skippedDownloadNoBlobCount = 0;
+            const activeKeys = new Set<string>();
+            for (const tr of demoBundle.transfers) {
+              if (!(NON_LOCKING_STATUSES as readonly string[]).includes(tr.status)) {
+                activeKeys.add(`${tr.portalAccountId}:${tr.consumptionId}:${tr.invoiceId}`);
+              }
+            }
+            const added: PaymentTransfer[] = [];
+            for (const inv of demoBundle.snapshot.invoices) {
+              if (!inv.isPaid || inv.isHidden) continue;
+              const paid = stringToBani(inv.paidAmountBani);
+              const suma = stringToBani(inv.sumaBani);
+              const eff = paid > 0n ? paid : suma > 0n ? suma : 0n;
+              if (eff <= 0n) continue;
+              if (input.scope === 'current_year' && !inv.issueDate.startsWith(`${now.getFullYear()}-`)) {
+                continue;
+              }
+              if (
+                input.scope === 'last_12_months' &&
+                (!/^\d{4}-\d{2}/.test(inv.issueDate) || inv.issueDate.slice(0, 7) < cutoffYm)
+              ) {
+                continue;
+              }
+              const key = `${inv.portalAccountId}:${inv.consumptionId}:${inv.invoiceId}`;
+              if (activeKeys.has(key)) {
+                alreadyExistedCount++;
+                continue;
+              }
+              const blobId = inv.documentsBlobId?.trim() || null;
+              const hasDemoLocal = input.downloadLocalPdfs && Boolean(blobId);
+              if (input.downloadLocalPdfs) {
+                if (blobId) downloadedLocalPdfCount++;
+                else skippedDownloadNoBlobCount++;
+              }
+              added.push({
+                id: `tr_demo_portal_${inv.invoiceId}_${Date.now()}`,
+                batchId: null,
+                portalAccountId: inv.portalAccountId,
+                consumptionId: inv.consumptionId,
+                invoiceId: inv.invoiceId,
+                invoiceNumber: inv.invoiceNumber,
+                locationName: inv.locationName,
+                providerName: inv.providerName,
+                issueDate: inv.issueDate,
+                amountBani: baniToString(eff),
+                currency: 'RON',
+                sourceIban: '',
+                destinationIban: inv.destinationIban || MUNTENIA_CONFERENCE_IBAN,
+                beneficiaryName: MUNTENIA_CONFERENCE_BENEFICIARY,
+                paymentReference:
+                  inv.referintaConferinta?.trim() || `${inv.providerName} / ${inv.invoiceNumber}`,
+                referenceCompacted: false,
+                status: 'COMPLETED',
+                bankOrderId: null,
+                bankPrintedReference: inv.opNumber?.trim() || null,
+                balanceBeforeBani: null,
+                balanceAfterBani: null,
+                preSubmitOrderIds: [],
+                proofSource: 'portal_existing',
+                proofVerificationMethod: 'portal_existing_verified',
+                stagingPdfPath: null,
+                archivedPdfPath: hasDemoLocal ? `/demo/${inv.invoiceNumber}.pdf` : null,
+                pdfSha256: null,
+                pdfSizeBytes: null,
+                portalBlobId: blobId,
+                portalVerifiedAt: nowIso,
+                whatsappMode: null,
+                whatsappAckAt: null,
+                skipWhatsApp: true,
+                bankConfirmedAt:
+                  inv.opDate && /^\d{4}-\d{2}-\d{2}/.test(inv.opDate)
+                    ? inv.opDate.slice(0, 10)
+                    : null,
+                submittedAt: null,
+                pushExpiresAt: null,
+                lastErrorCode: null,
+                lastErrorMessageRo: null,
+                lastErrorTechnical: null,
+                createdAt: nowIso,
+                updatedAt: nowIso
+              });
+              importedCount++;
+            }
+            if (added.length > 0) {
+              setDemoBundle((prev) => ({ ...prev, transfers: [...added, ...prev.transfers] }));
+            }
+            showToast(`Mod demonstrativ: ${importedCount} plăți legate în istoric.`, 'success');
+            return {
+              scope: input.scope,
+              importedCount,
+              alreadyExistedCount,
+              downloadedLocalPdfCount,
+              downloadFailedCount: 0,
+              skippedDownloadNoBlobCount,
+              downloadWarnings: []
+            };
+          }}
+          onClose={() => {
+            setPortalHistoryProgress(null);
+            setPortalHistoryImportOpen(false);
           }}
         />
       ) : null}

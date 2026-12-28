@@ -1,6 +1,6 @@
 {
   "name": "utilitati-muntenia",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "Aplicație desktop deterministă pentru gestionarea și plata facturilor de utilități (Conferința Muntenia, BCR George Web, WhatsApp).",
   "author": "Utilități Muntenia",

@@ -1725,6 +1725,7 @@ export class BcrGeorgeAdapter implements IBcrGeorgeAdapter {
 
         // 4. Bring to front, click Continue, and await REAL submit completion event BEFORE detaching CDP!
         await page.bringToFront().catch(() => undefined);
+        await conn.handle?.bringToFront?.().catch(() => undefined);
 
         const submitEvents: Array<Promise<unknown>> = [];
         if (typeof page.waitForResponse === 'function') {

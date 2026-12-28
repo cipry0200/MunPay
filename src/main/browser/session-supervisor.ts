@@ -12,7 +12,7 @@
  * - Cleanly terminates only spawned child PID trees on shutdown.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -97,6 +97,72 @@ export function isPidAlive(pid: number): boolean {
     // EPERM means process exists, owned by another user
     return code === 'EPERM';
   }
+}
+
+/**
+ * Raises a spawned browser process window to the OS foreground without requiring
+ * macOS Automation or Accessibility permissions.
+ * - macOS: AppKit `NSRunningApplication.activateWithOptions(3)` via JXA.
+ * - Windows: PowerShell `ShowWindow(SW_RESTORE)` + `SetForegroundWindow`.
+ * Never throws; returns `false` if unavailable or the process has no window.
+ */
+export async function activateBrowserWindowByPid(
+  pid: number | null,
+  platform: NodeJS.Platform = process.platform
+): Promise<boolean> {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+
+  if (platform === 'darwin') {
+    const jxaScript =
+      `ObjC.import('AppKit');` +
+      `var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});` +
+      `if (app && !app.isNil()) { app.activateWithOptions(3); 'ok'; } else { 'missing'; }`;
+    return new Promise<boolean>((resolve) => {
+      try {
+        execFile(
+          '/usr/bin/osascript',
+          ['-l', 'JavaScript', '-e', jxaScript],
+          { timeout: 2500, windowsHide: true },
+          (err, stdout) => {
+            resolve(!err && stdout.trim() === 'ok');
+          }
+        );
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  if (platform === 'win32') {
+    const psScript = [
+      `$ErrorActionPreference = 'Stop'`,
+      `$p = Get-Process -Id ${pid}`,
+      `$h = $p.MainWindowHandle`,
+      `if ($h -eq [IntPtr]::Zero) { 'missing'; exit 0 }`,
+      `Add-Type -Namespace MunPayWin32 -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);'`,
+      `[MunPayWin32.Native]::ShowWindow($h, 9) | Out-Null`,
+      `[MunPayWin32.Native]::SetForegroundWindow($h) | Out-Null`,
+      `'ok'`
+    ].join('; ');
+    return new Promise<boolean>((resolve) => {
+      try {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+          { timeout: 2500, windowsHide: true },
+          (err, stdout) => {
+            resolve(!err && stdout.trim() === 'ok');
+          }
+        );
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  return false;
 }
 
 function defaultKillProcessTree(pid: number): void {
@@ -288,6 +354,7 @@ export interface CleanStockBrowserHandle {
   pid: number | null;
   connectCdp(): Promise<{ browser: Browser; context: BrowserContext; page: Page }>;
   listTabs(): Promise<CleanStockBrowserTab[]>;
+  bringToFront?(): Promise<void>;
   isAlive(): boolean;
   terminate(): Promise<void>;
 }
@@ -353,6 +420,7 @@ export interface BrowserSessionSupervisorOptions {
   fetchImpl?: typeof fetch;
   isProcessAlive?: (pid: number) => boolean;
   killProcessTree?: (pid: number) => Promise<void> | void;
+  activateProcessWindow?: (pid: number) => Promise<boolean> | boolean;
   terminateGraceMs?: number;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
@@ -376,6 +444,7 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
   private readonly fetchImpl: typeof fetch;
   private readonly pidAliveCheck: (pid: number) => boolean;
   private readonly killTree: (pid: number) => Promise<void> | void;
+  private readonly activateProcessWindow: (pid: number) => Promise<boolean> | boolean;
   private readonly terminateGraceMs: number;
   private readonly onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
   private readonly activeSessions = new Map<BrowserProfileName, ActiveSessionEntry>();
@@ -403,6 +472,7 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.pidAliveCheck = options.isProcessAlive ?? isPidAlive;
     this.killTree = options.killProcessTree ?? defaultKillProcessTree;
+    this.activateProcessWindow = options.activateProcessWindow ?? activateBrowserWindowByPid;
     this.terminateGraceMs = options.terminateGraceMs ?? 5_000;
     this.onLog = options.onLog;
   }
@@ -549,6 +619,16 @@ export class BrowserSessionSupervisor implements IBrowserSessionSupervisor {
               title: String(item.title ?? '')
             }))
           : [];
+      },
+      bringToFront: async () => {
+        if (terminated || childPid === null || !this.pidAliveCheck(childPid)) {
+          return;
+        }
+        try {
+          await this.activateProcessWindow(childPid);
+        } catch {
+          // Best-effort OS foreground activation; never break interactive login
+        }
       },
       isAlive: () => !terminated && childPid !== null && this.pidAliveCheck(childPid),
       terminate: async () => {

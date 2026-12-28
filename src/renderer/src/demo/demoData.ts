@@ -1862,7 +1862,7 @@ export function buildDemoDiagnostics(): DiagnosticReport {
   const now = new Date().toISOString();
   return {
     generatedAt: now,
-    appVersion: '0.4.1',
+    appVersion: '0.4.2',
     platform: 'demo',
     arch: 'arm64',
     electronVersion: '37.10.3',
