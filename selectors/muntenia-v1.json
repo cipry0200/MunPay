@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "manifestVersion": "1.1.0",
+  "updatedAt": "2026-12-24T21:25:00Z",
+  "portal": {
+    "loginEmailInput": "input[name=\"email\"]",
+    "loginPasswordInput": "input[name=\"password\"]",
+    "login2faInput": "input[name=\"code\"]",
+    "loginRememberCheckbox": "input[name=\"remember\"]",
+    "loginSubmitButton": "button[type=\"submit\"]",
+    "turnstileContainer": ".cf-turnstile",
+    "turnstileTokenInput": "input[name=\"cf-turnstile-response\"]",
+    "turnstileIframe": "iframe[src*=\"challenges.cloudflare.com\"]",
+    "logoutIndicator": "a[href*=\"logout\"], form[action*=\"logout\"]",
+    "dashboardAccountName": ".shell__account-name",
+    "dashboardMetaStrong": ".dashboard__meta strong",
+    "dashboardTotalValue": ".dashboard__total-value",
+    "dashboardItem": ".dashboard__item",
+    "dashboardPlaceLink": "a.dashboard__place-link[href*=\"consumption\"]",
+    "dashboardAmount": ".dashboard__amount",
+    "consumptionSection": "section.invoice-book[data-consumption-invoices]",
+    "csrfInput": "input[data-csrf]",
+    "tableContainer": "table.invoice-book__table",
+    "tableRow": "table.invoice-book__table tbody tr",
+    "tableTotals": "[data-totals]",
+    "paymentDialogOpen": "dialog[data-payment][open]",
+    "paymentContext": "[data-payment-context]",
+    "paymentMethodInput": "input[name=\"method_id\"]",
+    "paymentConsumptionInput": "input[name=\"consumption_id\"]",
+    "paymentInvoiceInput": "input[name=\"invoice_id\"]",
+    "paymentMonthInput": "input[name=\"month\"]",
+    "paymentTokenInput": "input[name=\"_token\"]",
+    "paymentFileInput": "input[type=\"file\"][name=\"attachment\"]",
+    "paymentSubmitText": "Salvează plata",
+    "actionStatus": "[data-action-status]",
+    "linesDialog": "dialog[data-lines]"
+  },
+  "george": {
+    "phase0Pending": false,
+    "ordersHashRoute": "#/orders",
+    "printHashRoutePrefix": "#/orders/print/",
+    "beneficiaryMaxLen": 35,
+    "referenceMaxLen": 140,
+    "pushTimeoutSeconds": 180,
+    "pushReconcileTtlSeconds": 300,
+    "bannedActionTexts": [
+      "Reinitiaza",
+      "Reinițiază",
+      "Redo"
+    ],
+    "loginUsernameInput": "input#usernameInput[name=\"username\"]",
+    "loginContinueButton": "button.username__button",
+    "overviewAccountLinks": "a.g-card-overview-action-default[href^=\"#/currentAccount/\"]",
+    "overviewNewTransferAction": "a[data-cy=\"overview-card-main-action\"][href*=\"new-transfer\"]",
+    "accountAlias": "[data-cy=\"layout-product-info-alias\"]",
+    "accountMainAmount": "[data-cy=\"layout-product-info-main-amount\"]",
+    "stripeNewTransferButton": "a[data-cy=\"stripe-new-transfer-btn\"]",
+    "sideNewTransferLink": "a[data-cy=\"side-menu-item-new-transfer\"]",
+    "receiverNameInput": "input[data-cy=\"receiver-name-input\"]",
+    "ibanInput": "input[data-cy=\"base-account-input\"]",
+    "amountInput": "input[data-cy=\"amount-input\"]",
+    "currencySelect": "button[data-cy=\"currency-select\"]",
+    "referenceInput": "input[data-cy=\"payment-reference-input\"]",
+    "transferDateInput": "input[data-cy=\"transfer-date-input\"]",
+    "submitTransferButton": "button[data-cy=\"submit-button\"]",
+    "closeTransferButton": "button[data-cy=\"focus-page-close-btn\"]",
+    "failedOrdersList": "[data-cy=\"failed-orders-list\"]",
+    "transactionList": "div[data-cy=\"transaction-list\"]",
+    "debitTransactionRow": "tr[data-cy^=\"transaction-list-item-DR\"]",
+    "transactionPrintButton": "button[data-cy=\"print-button\"]",
+    "transactionRedoButtonBanned": "button[data-cy=\"redo-button\"]",
+    "modalDownloadPdfButton": "button[data-cy=\"download-button\"]",
+    "loginUserIdInput": [
+      "input#usernameInput[name=\"username\"]"
+    ],
+    "loginSubmitButton": [
+      "button.username__button"
+    ],
+    "logoutButton": [
+      "button[data-cy=\"nav-logout\"]"
+    ],
+    "accountIban": [
+      "[data-cy=\"layout-product-info-product-identifier\"]"
+    ],
+    "accountBalance": [
+      "[data-cy=\"layout-product-info-main-amount\"]"
+    ]
+  },
+  "whatsapp": {
+    "chatListReady": [
+      "#pane-side",
+      "div[aria-label=\"Chat list\"]",
+      "div[aria-label=\"Listă de conversații\"]"
+    ],
+    "qrCanvas": [
+      "canvas[aria-label*=\"QR\"]",
+      "[data-ref]"
+    ],
+    "composeBox": [
+      "footer [contenteditable=\"true\"]",
+      "div[contenteditable=\"true\"][data-tab=\"10\"]"
+    ],
+    "invalidNumberModal": [
+      "div[data-animate-modal-popup=\"true\"]",
+      "div[role=\"dialog\"]"
+    ],
+    "invalidNumberTextPatterns": [
+      "Phone number shared via url is invalid",
+      "phone number shared via url is invalid",
+      "Numărul de telefon partajat prin url este invalid",
+      "Numărul de telefon nu este pe WhatsApp",
+      "nu se află pe WhatsApp"
+    ],
+    "headerTitle": [
+      "header span[dir=\"auto\"]",
+      "#main header"
+    ],
+    "attachButton": [
+      "button[aria-label=\"Attach\"]",
+      "button[aria-label=\"Atașează\"]",
+      "span[data-icon=\"plus\"]",
+      "span[data-icon=\"clip\"]"
+    ],
+    "documentFileInput": [
+      "input[type=\"file\"][accept=\"*\"]",
+      "input[type=\"file\"]:not([accept^=\"image\"])"
+    ],
+    "sendButton": [
+      "button[aria-label=\"Send\"]",
+      "button[aria-label=\"Trimite\"]",
+      "span[data-icon=\"send\"]"
+    ],
+    "outgoingMessage": [
+      "[data-id^=\"true_\"]"
+    ],
+    "pendingIcon": [
+      "span[data-icon=\"msg-time\"]"
+    ],
+    "ackIcons": [
+      "span[data-icon=\"msg-check\"]",
+      "span[data-icon=\"msg-dblcheck\"]",
+      "span[data-icon=\"msg-dblcheck-ack\"]"
+    ],
+    "chatCheckIdleMs": 25000
+  }
+}

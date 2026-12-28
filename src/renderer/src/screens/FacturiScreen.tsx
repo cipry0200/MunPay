@@ -1,0 +1,2318 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertTriangle,
+  Building2,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  CreditCard,
+  Eye,
+  EyeOff,
+  FileText,
+  FileUp,
+  KeyRound,
+  MessageSquare,
+  MoreHorizontal,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X
+} from 'lucide-react';
+import { formatIban } from '@shared/iban';
+import { analyzeConsumptionAnomaly } from '@shared/consumption-anomaly';
+import { evaluateCashierRequestEligibility } from '@shared/cashier-request';
+import { formatRon, stringToBani } from '@shared/money';
+import {
+  buildInvoiceSearchHaystack,
+  matchesParsedMoney,
+  matchesSearchTokens,
+  normalizeSearchText,
+  parseMoneySearchCriteria,
+  tokenizeSearchQuery
+} from '@shared/search-normalize';
+import type {
+  ChurchLocation,
+  DashboardSnapshot,
+  InvoiceLineItem,
+  InvoiceRecord,
+  PaymentTransfer,
+  PortalAccount,
+  ReconciliationItem,
+  SyncProgressEvent,
+  TransferStatus
+} from '@shared/types';
+import { ReconcileBanner } from '@renderer/src/components/ReconcileBanner';
+import {
+  extractInvoiceMonthKey,
+  extractInvoiceYear,
+  formatMonthLabel,
+  formatRoDate,
+  formatRoDateTime,
+  getInvoiceClassificationMeta,
+  getLocationRuleMeta,
+  getRelativeDueDateBadge
+} from '@renderer/src/utils/formatters';
+
+type InvoiceFilter = 'payable' | 'attention' | 'all' | 'hidden';
+type GroupingMode = 'months' | 'churches';
+
+interface MonthBucket {
+  monthKey: string;
+  monthLabel: string;
+  invoices: InvoiceRecord[];
+  subtotalBani: bigint;
+}
+
+interface YearBucket {
+  year: string;
+  months: MonthBucket[];
+  invoiceCount: number;
+  subtotalBani: bigint;
+}
+
+interface ChurchGroup {
+  key: string;
+  locationName: string;
+  location: ChurchLocation | undefined;
+  invoices: InvoiceRecord[];
+  monthBuckets: MonthBucket[];
+  subtotalBani: bigint;
+}
+
+function compareInvoicesNewestFirst(a: InvoiceRecord, b: InvoiceRecord): number {
+  const dateDiff = (b.issueDate || '').localeCompare(a.issueDate || '');
+  if (dateDiff !== 0) return dateDiff;
+  const locDiff = a.locationName.localeCompare(b.locationName, 'ro');
+  if (locDiff !== 0) return locDiff;
+  return b.invoiceNumber.localeCompare(a.invoiceNumber, 'ro');
+}
+
+function compareYearsDesc(a: string, b: string): number {
+  const aNum = /^\d{4}$/.test(a);
+  const bNum = /^\d{4}$/.test(b);
+  if (aNum && bNum) return b.localeCompare(a);
+  if (aNum) return -1;
+  if (bNum) return 1;
+  return a.localeCompare(b, 'ro');
+}
+
+function buildMonthBuckets(invoices: InvoiceRecord[]): MonthBucket[] {
+  const sorted = [...invoices].sort(compareInvoicesNewestFirst);
+  const byMonth = new Map<string, InvoiceRecord[]>();
+  for (const inv of sorted) {
+    const key = extractInvoiceMonthKey(inv.issueDate);
+    const list = byMonth.get(key);
+    if (list) list.push(inv);
+    else byMonth.set(key, [inv]);
+  }
+  return Array.from(byMonth.entries())
+    .sort(([a], [b]) => b.localeCompare(a))
+    .map(([monthKey, list]) => ({
+      monthKey,
+      monthLabel: formatMonthLabel(monthKey),
+      invoices: list,
+      subtotalBani: list.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n)
+    }));
+}
+
+function getActiveTransferPill(
+  status: TransferStatus
+): { label: string; tone: 'green' | 'blue' | 'amber' } {
+  switch (status) {
+    case 'COMPLETED':
+      return { label: 'Achitată', tone: 'green' };
+    case 'PORTAL_UPLOADED':
+    case 'CASHIER_NOTIFIED':
+      return { label: 'Încărcată pe portal', tone: 'blue' };
+    case 'INITIATING':
+    case 'AWAITING_BIOMETRIC_PAY':
+    case 'GEORGE_CONFIRMED':
+    case 'PDF_VERIFIED':
+      return { label: 'Plată în curs', tone: 'blue' };
+    case 'UNKNOWN_PENDING_RECONCILE':
+    case 'PARTIAL_FAILED_PDF':
+    case 'PARTIAL_FAILED_PORTAL':
+    case 'PARTIAL_FAILED_WHATSAPP':
+    default:
+      return { label: 'Necesită reluare', tone: 'amber' };
+  }
+}
+
+function isEligiblePayableInvoice(inv: InvoiceRecord): boolean {
+  return (
+    inv.classification === 'PAYABLE' &&
+    !inv.isPaid &&
+    !inv.activeTransferId &&
+    !inv.isHidden
+  );
+}
+
+function isActiveLockedTransfer(inv: InvoiceRecord): boolean {
+  return Boolean(inv.activeTransferId && inv.activeTransferStatus !== 'COMPLETED');
+}
+
+function isAttentionInvoice(inv: InvoiceRecord): boolean {
+  if (inv.isHidden) return false;
+  if (isEligiblePayableInvoice(inv)) return false;
+  return (
+    isActiveLockedTransfer(inv) ||
+    (inv.classification !== 'PAYABLE' && inv.classification !== 'PAID')
+  );
+}
+
+interface FacturiScreenProps {
+  snapshot: DashboardSnapshot;
+  transfers?: PaymentTransfer[];
+  syncing: boolean;
+  syncProgress: SyncProgressEvent | null;
+  busyTransferId: string | null;
+  isDemoMode: boolean;
+  onSync: () => Promise<void>;
+  onStartPaySelected: (invoiceIds: string[]) => void;
+  onOpenManualAttach: (invoice: InvoiceRecord) => void;
+  onOpenPortalAlreadyPaidCashierOnly: (invoice: InvoiceRecord) => void;
+  onRequestCashierAmount?: (invoice: InvoiceRecord) => void;
+  onSetInvoiceHidden?: (invoiceRecordId: string, hidden: boolean, reason?: string) => Promise<void>;
+  onSetInvoicesHiddenBulk?: (
+    invoiceRecordIds: string[],
+    hidden: boolean,
+    reason?: string
+  ) => Promise<void>;
+  onLoadInvoiceLines: (invoice: InvoiceRecord) => Promise<InvoiceLineItem[]>;
+  onAutoReconcile: (transferId: string) => void;
+  onResumePartial: (item: ReconciliationItem) => void;
+  onManualResolve: (
+    transferId: string,
+    outcome: 'not_executed' | 'executed_with_pdf',
+    pdfFilePath?: string
+  ) => Promise<void>;
+  onPickProofFile: () => Promise<string | null>;
+  onGoToSettings: () => void;
+  focusInvoiceRequest?: { invoiceRecordId: string; nonce: number } | null;
+  onConsumeFocusInvoice?: () => void;
+  selectionClearToken?: number;
+  onEnterDemoMode: () => void;
+}
+
+type InvoiceLinesState =
+  | { status: 'loading' }
+  | { status: 'loaded'; lines: InvoiceLineItem[] }
+  | { status: 'error'; errorRo: string };
+
+const MAX_PAYMENT_BATCH_SIZE = 50;
+const MAX_HIDE_BATCH_SIZE = 200;
+const SEARCH_AUTO_EXPAND_ROW_BUDGET = 120;
+const MONTH_ROW_PAGE_SIZE = 50;
+
+function formatVatIncludedNote(vatIncluded: InvoiceLineItem['vatIncluded']): string | null {
+  if (vatIncluded === 'included') return 'cu TVA inclus';
+  if (vatIncluded === 'excluded') return 'fără TVA';
+  if (vatIncluded === 'unknown') return 'TVA neprecizat';
+  return null;
+}
+
+export const FacturiScreen: React.FC<FacturiScreenProps> = ({
+  snapshot,
+  transfers = [],
+  syncing,
+  syncProgress,
+  busyTransferId,
+  isDemoMode,
+  onSync,
+  onStartPaySelected,
+  onOpenManualAttach,
+  onOpenPortalAlreadyPaidCashierOnly,
+  onRequestCashierAmount,
+  onSetInvoiceHidden,
+  onSetInvoicesHiddenBulk,
+  onLoadInvoiceLines,
+  onAutoReconcile,
+  onResumePartial,
+  onManualResolve,
+  onPickProofFile,
+  onGoToSettings,
+  focusInvoiceRequest,
+  onConsumeFocusInvoice,
+  selectionClearToken,
+  onEnterDemoMode
+}) => {
+  const [filter, setFilter] = useState<InvoiceFilter>('payable');
+  const [grouping, setGrouping] = useState<GroupingMode>('months');
+  const [yearFilter, setYearFilter] = useState<string>('all');
+  const [expandedPriorYears, setExpandedPriorYears] = useState<Set<string>>(() => new Set());
+  const [collapsedLatestYear, setCollapsedLatestYear] = useState<boolean>(false);
+  const [monthToggleOverrides, setMonthToggleOverrides] = useState<Record<string, boolean>>({});
+  const [searchFoldOverrides, setSearchFoldOverrides] = useState<Record<string, boolean>>({});
+  const [monthRowLimits, setMonthRowLimits] = useState<Record<string, number>>({});
+  const [search, setSearch] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectionPopoverOpen, setSelectionPopoverOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<{
+    invoice: InvoiceRecord;
+    anchorRect: DOMRect;
+    canSelect: boolean;
+    canRequestCashier: boolean;
+    isHideLocked: boolean;
+    isPersonalLocation: boolean;
+  } | null>(null);
+  const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
+  const [linesStateById, setLinesStateById] = useState<Record<string, InvoiceLinesState>>({});
+  const linesReqSeqRef = useRef<Map<string, number>>(new Map());
+  const [highlightedInvoiceId, setHighlightedInvoiceId] = useState<string | null>(null);
+  const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevSelectionClearTokenRef = useRef<number | undefined>(selectionClearToken);
+
+  useEffect(() => {
+    if (
+      selectionClearToken !== undefined &&
+      selectionClearToken !== prevSelectionClearTokenRef.current
+    ) {
+      prevSelectionClearTokenRef.current = selectionClearToken;
+      setSelectedIds(new Set());
+      setSelectionPopoverOpen(false);
+    }
+  }, [selectionClearToken]);
+
+  useEffect(() => {
+    if (!focusInvoiceRequest) return;
+    const target = snapshot.invoices.find((i) => i.id === focusInvoiceRequest.invoiceRecordId);
+    if (!target) {
+      onConsumeFocusInvoice?.();
+      return;
+    }
+
+    let nextFilter: InvoiceFilter;
+    if (target.isHidden) {
+      nextFilter = 'hidden';
+    } else if (isEligiblePayableInvoice(target)) {
+      nextFilter = 'payable';
+    } else if (isAttentionInvoice(target)) {
+      nextFilter = 'attention';
+    } else {
+      nextFilter = 'all';
+    }
+
+    const targetYear = extractInvoiceYear(target.issueDate);
+    const targetMonthKey = extractInvoiceMonthKey(target.issueDate);
+    setFilter(nextFilter);
+    setSearch('');
+    setYearFilter('all');
+    setCollapsedLatestYear(false);
+    setExpandedPriorYears((prev) => {
+      const next = new Set(prev);
+      next.add(targetYear);
+      return next;
+    });
+    const fullLimit = Math.max(MONTH_ROW_PAGE_SIZE, snapshot.invoices.length);
+    setMonthToggleOverrides((prev) => ({
+      ...prev,
+      [`m:all:${targetYear}:${targetMonthKey}`]: true,
+      [`c:all:${target.portalAccountId}:${target.consumptionId}:${targetMonthKey}`]: true
+    }));
+    setMonthRowLimits((prev) => ({
+      ...prev,
+      [`m:all:${targetYear}:${targetMonthKey}`]: fullLimit,
+      [`c:all:${target.portalAccountId}:${target.consumptionId}:${targetMonthKey}`]: fullLimit
+    }));
+    setHighlightedInvoiceId(target.id);
+
+    let cancelled = false;
+    const clearHighlightTimer = window.setTimeout(() => {
+      if (!cancelled) {
+        setHighlightedInvoiceId((cur) => (cur === target.id ? null : cur));
+      }
+    }, 2600);
+
+    const scrollToRow = () => {
+      if (cancelled) return;
+      const el = rowElementsRef.current.get(target.id);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      onConsumeFocusInvoice?.();
+    };
+
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        window.setTimeout(scrollToRow, 50);
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(clearHighlightTimer);
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [focusInvoiceRequest, onConsumeFocusInvoice, snapshot.invoices]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const closeMenu = () => setOpenMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('resize', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('resize', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenu]);
+
+  const locationMap = useMemo(() => {
+    const map = new Map<string, ChurchLocation>();
+    for (const loc of snapshot.locations) {
+      map.set(`${loc.portalAccountId}:${loc.consumptionId}`, loc);
+    }
+    return map;
+  }, [snapshot.locations]);
+
+  const accountById = useMemo(() => {
+    const map = new Map<string, PortalAccount>();
+    for (const acc of snapshot.portalAccounts) {
+      map.set(acc.id, acc);
+    }
+    return map;
+  }, [snapshot.portalAccounts]);
+
+  const normalizedSearch = useMemo(() => normalizeSearchText(search), [search]);
+  const hasSearchQuery = normalizedSearch.length > 0;
+  const searchTokens = useMemo(() => tokenizeSearchQuery(normalizedSearch), [normalizedSearch]);
+  const moneyCriteria = useMemo(() => parseMoneySearchCriteria(search), [search]);
+
+  // Lazy search indexing: 0ms cost on normal renders when search is empty.
+  const invoiceHaystacks = useMemo(() => {
+    if (!hasSearchQuery) return null;
+    const map = new Map<string, string>();
+    for (const inv of snapshot.invoices) {
+      map.set(inv.id, buildInvoiceSearchHaystack(inv));
+    }
+    return map;
+  }, [snapshot.invoices, hasSearchQuery]);
+
+  const HIDE_BLOCKING_STATUSES = useMemo(
+    () =>
+      new Set<TransferStatus>([
+        'INITIATING',
+        'AWAITING_BIOMETRIC_PAY',
+        'UNKNOWN_PENDING_RECONCILE',
+        'GEORGE_CONFIRMED',
+        'PDF_VERIFIED',
+        'PARTIAL_FAILED_PDF',
+        'PARTIAL_FAILED_PORTAL'
+      ]),
+    []
+  );
+
+  // Single-pass partition for tab badge counts and payable selection list
+  const { payableInvoices, attentionOnlyCount, visibleAllCount, hiddenCount } = useMemo(() => {
+    const payable: InvoiceRecord[] = [];
+    let attention = 0;
+    let visibleAll = 0;
+    let hidden = 0;
+    for (const inv of snapshot.invoices) {
+      if (inv.isHidden) {
+        hidden++;
+        continue;
+      }
+      visibleAll++;
+      if (isEligiblePayableInvoice(inv)) {
+        payable.push(inv);
+      } else if (isAttentionInvoice(inv)) {
+        attention++;
+      }
+    }
+    return {
+      payableInvoices: payable,
+      attentionOnlyCount: attention,
+      visibleAllCount: visibleAll,
+      hiddenCount: hidden
+    };
+  }, [snapshot.invoices]);
+
+  // Step 0: Invoices belonging to the current tab before search/year filters
+  const tabBaseInvoices = useMemo(() => {
+    return snapshot.invoices.filter((inv) => {
+      if (filter === 'hidden') return Boolean(inv.isHidden);
+      if (inv.isHidden) return false;
+      if (filter === 'payable') return isEligiblePayableInvoice(inv);
+      if (filter === 'attention') return isAttentionInvoice(inv);
+      return true;
+    });
+  }, [snapshot.invoices, filter]);
+
+  // Step 1: Apply diacritic- & money-tolerant search using hoisted criteria
+  const statusAndSearchInvoices = useMemo(() => {
+    if (!hasSearchQuery || !invoiceHaystacks) return tabBaseInvoices;
+    return tabBaseInvoices.filter((inv) => {
+      const hay = invoiceHaystacks.get(inv.id) ?? '';
+      return (
+        matchesSearchTokens(hay, searchTokens) ||
+        matchesParsedMoney(inv.remainingBani, moneyCriteria) ||
+        matchesParsedMoney(inv.sumaBani, moneyCriteria)
+      );
+    });
+  }, [tabBaseInvoices, hasSearchQuery, invoiceHaystacks, searchTokens, moneyCriteria]);
+
+  const availableYears = useMemo(() => {
+    const set = new Set<string>();
+    for (const inv of statusAndSearchInvoices) {
+      set.add(extractInvoiceYear(inv.issueDate));
+    }
+    return Array.from(set).sort(compareYearsDesc);
+  }, [statusAndSearchInvoices]);
+
+  const effectiveYearFilter =
+    yearFilter === 'all' || availableYears.includes(yearFilter) ? yearFilter : 'all';
+
+  // Step 2: Apply year filter
+  const filteredInvoices = useMemo(() => {
+    if (effectiveYearFilter === 'all') return statusAndSearchInvoices;
+    return statusAndSearchInvoices.filter(
+      (inv) => extractInvoiceYear(inv.issueDate) === effectiveYearFilter
+    );
+  }, [statusAndSearchInvoices, effectiveYearFilter]);
+
+  // Year -> Month grouping (for "Pe luni" default view)
+  const groupedByYear = useMemo<YearBucket[]>(() => {
+    const byYear = new Map<string, InvoiceRecord[]>();
+    for (const inv of filteredInvoices) {
+      const y = extractInvoiceYear(inv.issueDate);
+      const list = byYear.get(y);
+      if (list) list.push(inv);
+      else byYear.set(y, [inv]);
+    }
+
+    return Array.from(byYear.entries())
+      .sort(([a], [b]) => compareYearsDesc(a, b))
+      .map(([year, list]) => {
+        const months = buildMonthBuckets(list);
+        const subtotalBani = list.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n);
+        return {
+          year,
+          months,
+          invoiceCount: list.length,
+          subtotalBani
+        };
+      });
+  }, [filteredInvoices]);
+
+  // Church -> Month grouping (for "Pe biserici" view)
+  const groupedByChurch = useMemo<ChurchGroup[]>(() => {
+    const groups = new Map<
+      string,
+      {
+        key: string;
+        locationName: string;
+        location: ChurchLocation | undefined;
+        invoices: InvoiceRecord[];
+      }
+    >();
+
+    for (const inv of filteredInvoices) {
+      const key = `${inv.portalAccountId}:${inv.consumptionId}`;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.invoices.push(inv);
+      } else {
+        groups.set(key, {
+          key,
+          locationName: inv.locationName,
+          location: locationMap.get(key),
+          invoices: [inv]
+        });
+      }
+    }
+
+    return Array.from(groups.values())
+      .sort((a, b) => a.locationName.localeCompare(b.locationName, 'ro'))
+      .map((g) => ({
+        ...g,
+        monthBuckets: buildMonthBuckets(g.invoices),
+        subtotalBani: g.invoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n)
+      }));
+  }, [filteredInvoices, locationMap]);
+
+  const visiblePayableInvoices = useMemo(
+    () => filteredInvoices.filter((i) => isEligiblePayableInvoice(i)),
+    [filteredInvoices]
+  );
+
+  const visiblePayableTotalBani = useMemo(
+    () => visiblePayableInvoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n),
+    [visiblePayableInvoices]
+  );
+
+  const selectedInvoices = useMemo(
+    () => payableInvoices.filter((inv) => selectedIds.has(inv.id)),
+    [payableInvoices, selectedIds]
+  );
+
+  const visibleInvoiceIdSet = useMemo(
+    () => new Set(filteredInvoices.map((inv) => inv.id)),
+    [filteredInvoices]
+  );
+
+  const selectedInViewCount = useMemo(
+    () => selectedInvoices.filter((inv) => visibleInvoiceIdSet.has(inv.id)).length,
+    [selectedInvoices, visibleInvoiceIdSet]
+  );
+
+  const selectedOutOfFilterCount = selectedInvoices.length - selectedInViewCount;
+  const exceedsPaymentLimit = selectedInvoices.length > MAX_PAYMENT_BATCH_SIZE;
+  const exceedsHideLimit = selectedInvoices.length > MAX_HIDE_BATCH_SIZE;
+
+  const selectedTotalBani = useMemo(
+    () => selectedInvoices.reduce((acc, inv) => acc + stringToBani(inv.remainingBani), 0n),
+    [selectedInvoices]
+  );
+
+  useEffect(() => {
+    if (selectedInvoices.length === 0 && selectionPopoverOpen) {
+      setSelectionPopoverOpen(false);
+    }
+  }, [selectedInvoices.length, selectionPopoverOpen]);
+
+  useEffect(() => {
+    if (!selectionPopoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectionPopoverOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectionPopoverOpen]);
+
+  const isFilteredByYear = effectiveYearFilter !== 'all';
+  const hasActiveListFilter = hasSearchQuery || isFilteredByYear;
+  const autoExpandAllSearchMatches =
+    hasSearchQuery && filteredInvoices.length <= SEARCH_AUTO_EXPAND_ROW_BUDGET;
+  const renderNow = new Date();
+
+  const loadedLinesMap = useMemo(() => {
+    const map = new Map<string, InvoiceLineItem[]>();
+    for (const [id, st] of Object.entries(linesStateById)) {
+      if (st.status === 'loaded') map.set(id, st.lines);
+    }
+    return map;
+  }, [linesStateById]);
+
+  function toggleSelect(invId: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(invId)) next.delete(invId);
+      else next.add(invId);
+      return next;
+    });
+  }
+
+  function toggleSelectGroup(groupInvoices: InvoiceRecord[]) {
+    const eligible = groupInvoices.filter(
+      (i) => i.classification === 'PAYABLE' && !i.isPaid && !i.activeTransferId
+    );
+    if (eligible.length === 0) return;
+    const allSelected = eligible.every((i) => selectedIds.has(i.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const inv of eligible) {
+        if (allSelected) next.delete(inv.id);
+        else next.add(inv.id);
+      }
+      return next;
+    });
+  }
+
+  function isYearExpanded(year: string, index: number): boolean {
+    if (hasSearchQuery) {
+      const sKey = `y:${year}`;
+      return searchFoldOverrides[sKey] ?? (autoExpandAllSearchMatches || index === 0);
+    }
+    if (isFilteredByYear || groupedByYear.length === 1) return true;
+    if (index === 0) return !collapsedLatestYear;
+    return expandedPriorYears.has(year);
+  }
+
+  function toggleYearSection(year: string, index: number) {
+    if (hasSearchQuery) {
+      const sKey = `y:${year}`;
+      const cur = searchFoldOverrides[sKey] ?? (autoExpandAllSearchMatches || index === 0);
+      setSearchFoldOverrides((prev) => ({ ...prev, [sKey]: !cur }));
+      return;
+    }
+    if (index === 0) {
+      setCollapsedLatestYear((c) => !c);
+      return;
+    }
+    setExpandedPriorYears((prev) => {
+      const next = new Set(prev);
+      if (next.has(year)) next.delete(year);
+      else next.add(year);
+      return next;
+    });
+  }
+
+  function isMonthExpandedInMonthsView(
+    year: string,
+    yearIdx: number,
+    monthKey: string,
+    monthIdx: number
+  ): boolean {
+    const key = `m:${effectiveYearFilter}:${year}:${monthKey}`;
+    if (hasSearchQuery) {
+      return (
+        searchFoldOverrides[key] ??
+        (autoExpandAllSearchMatches || (yearIdx === 0 && monthIdx < 2))
+      );
+    }
+    const override = monthToggleOverrides[key];
+    if (override !== undefined) return override;
+    // Latest year (or explicitly selected year pill) opens its 2 most recent months;
+    // prior years expanded under "Toți anii" start with all months collapsed to crisp 1-row cards.
+    if (yearIdx === 0) return monthIdx < 2;
+    return false;
+  }
+
+  function toggleMonthInMonthsView(
+    year: string,
+    yearIdx: number,
+    monthKey: string,
+    monthIdx: number
+  ) {
+    const key = `m:${effectiveYearFilter}:${year}:${monthKey}`;
+    const current = isMonthExpandedInMonthsView(year, yearIdx, monthKey, monthIdx);
+    if (hasSearchQuery) {
+      setSearchFoldOverrides((prev) => ({ ...prev, [key]: !current }));
+      return;
+    }
+    setMonthToggleOverrides((prev) => ({ ...prev, [key]: !current }));
+  }
+
+  function isMonthExpandedInChurchView(
+    churchKey: string,
+    churchIdx: number,
+    monthKey: string,
+    monthIdx: number
+  ): boolean {
+    const key = `c:${effectiveYearFilter}:${churchKey}:${monthKey}`;
+    if (hasSearchQuery) {
+      return (
+        searchFoldOverrides[key] ??
+        (autoExpandAllSearchMatches || (churchIdx < 2 && monthIdx < 2))
+      );
+    }
+    const override = monthToggleOverrides[key];
+    if (override !== undefined) return override;
+    return monthIdx < 2;
+  }
+
+  function toggleMonthInChurchView(
+    churchKey: string,
+    churchIdx: number,
+    monthKey: string,
+    monthIdx: number
+  ) {
+    const key = `c:${effectiveYearFilter}:${churchKey}:${monthKey}`;
+    const current = isMonthExpandedInChurchView(churchKey, churchIdx, monthKey, monthIdx);
+    if (hasSearchQuery) {
+      setSearchFoldOverrides((prev) => ({ ...prev, [key]: !current }));
+      return;
+    }
+    setMonthToggleOverrides((prev) => ({ ...prev, [key]: !current }));
+  }
+
+  async function fetchInvoiceLines(inv: InvoiceRecord) {
+    const nextSeq = (linesReqSeqRef.current.get(inv.id) ?? 0) + 1;
+    linesReqSeqRef.current.set(inv.id, nextSeq);
+    setLinesStateById((prev) => ({
+      ...prev,
+      [inv.id]: { status: 'loading' }
+    }));
+    try {
+      const lines = await onLoadInvoiceLines(inv);
+      if (linesReqSeqRef.current.get(inv.id) !== nextSeq) return;
+      setLinesStateById((prev) => ({
+        ...prev,
+        [inv.id]: { status: 'loaded', lines }
+      }));
+    } catch {
+      if (linesReqSeqRef.current.get(inv.id) !== nextSeq) return;
+      setLinesStateById((prev) => ({
+        ...prev,
+        [inv.id]: {
+          status: 'error',
+          errorRo: 'Nu am putut încărca detaliile de pe portal.'
+        }
+      }));
+    }
+  }
+
+  async function toggleExpandLines(inv: InvoiceRecord) {
+    if (expandedInvoiceId === inv.id) {
+      setExpandedInvoiceId(null);
+      return;
+    }
+    setExpandedInvoiceId(inv.id);
+    const current = linesStateById[inv.id];
+    if (current?.status === 'loaded' || current?.status === 'loading') return;
+    await fetchInvoiceLines(inv);
+  }
+
+  function renderInvoiceRow(inv: InvoiceRecord, showChurchPill: boolean) {
+    const canSelect = isEligiblePayableInvoice(inv);
+    const isHideLocked = Boolean(
+      inv.activeTransferStatus && HIDE_BLOCKING_STATUSES.has(inv.activeTransferStatus)
+    );
+    const isSelected = selectedIds.has(inv.id);
+    const isPaidRow =
+      inv.isPaid || inv.classification === 'PAID' || inv.activeTransferStatus === 'COMPLETED';
+    const isPartialRow = !isPaidRow && inv.classification === 'PARTIAL_PAID';
+    const badge = getInvoiceClassificationMeta(inv.classification);
+    const displayAmountBani = isPaidRow ? inv.sumaBani : inv.remainingBani;
+    const isNegative = stringToBani(displayAmountBani) < 0n;
+    const isExpanded = expandedInvoiceId === inv.id;
+    const linesState = linesStateById[inv.id];
+    const cachedLines = linesState?.status === 'loaded' ? linesState.lines : undefined;
+    const drawerId = `drawer-${inv.id}`;
+    const loc = locationMap.get(`${inv.portalAccountId}:${inv.consumptionId}`);
+    const portalAccount = accountById.get(inv.portalAccountId) ?? null;
+    const ruleMeta = loc && loc.rule !== 'BANK_TRANSFER' ? getLocationRuleMeta(loc.rule) : null;
+    const isPersonalLocation =
+      loc?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
+    const dueBadge =
+      !isPaidRow && !inv.isHidden && inv.dueDate
+        ? getRelativeDueDateBadge(inv.dueDate, renderNow)
+        : null;
+    const consumptionAnomaly =
+      isExpanded && cachedLines && cachedLines.length > 0
+        ? analyzeConsumptionAnomaly({
+            currentInvoice: inv,
+            currentLines: cachedLines,
+            historicalInvoices: snapshot.invoices,
+            historicalLinesByInvoiceId: loadedLinesMap
+          })
+        : null;
+
+    const firstQtyLine = cachedLines?.find((l) => Boolean(l.quantity?.trim()));
+    const summaryConsum = firstQtyLine
+      ? `${firstQtyLine.quantity}${firstQtyLine.unit ? ` ${firstQtyLine.unit}` : ''}`
+      : '—';
+    const firstPeriodLine = cachedLines?.find((l) => Boolean(l.period?.trim()));
+    const summaryPeriod =
+      firstPeriodLine?.period?.trim() || formatMonthLabel(extractInvoiceMonthKey(inv.issueDate));
+
+    return (
+      <div
+        key={inv.id}
+        ref={(el) => {
+          if (el) rowElementsRef.current.set(inv.id, el);
+          else rowElementsRef.current.delete(inv.id);
+        }}
+      >
+        <div
+          className={`invoice-row ${inv.isHidden ? 'is-hidden-row' : ''} ${
+            isSelected ? 'selected' : ''
+          } ${highlightedInvoiceId === inv.id ? 'is-highlighted' : ''} ${
+            !canSelect ? 'muted' : ''
+          }`}
+        >
+          {/* Checkbox (omitted on hidden rows) */}
+          {!inv.isHidden ? (
+            <div>
+              {canSelect ? (
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={isSelected}
+                  onChange={() => toggleSelect(inv.id)}
+                  aria-label={`Selectează factura ${inv.invoiceNumber}`}
+                />
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Primary title (Church in Pe luni, Provider in Pe biserici) + secondary metadata */}
+          <button
+            type="button"
+            className="invoice-row-toggle"
+            aria-expanded={isExpanded}
+            aria-controls={drawerId}
+            onClick={() => void toggleExpandLines(inv)}
+          >
+            <div className="invoice-title-line">
+              {isExpanded ? (
+                <ChevronDown
+                  size={13}
+                  color="var(--text-tertiary)"
+                  style={{ flexShrink: 0, marginTop: 3 }}
+                />
+              ) : (
+                <ChevronRight
+                  size={13}
+                  color="var(--text-tertiary)"
+                  style={{ flexShrink: 0, marginTop: 3 }}
+                />
+              )}
+              <span
+                className="invoice-primary-title"
+                title={showChurchPill ? inv.locationName : inv.providerName}
+              >
+                {showChurchPill ? inv.locationName : inv.providerName}
+              </span>
+            </div>
+            <div className="invoice-meta invoice-meta-indented">
+              {showChurchPill ? (
+                <>
+                  <span className="invoice-secondary-provider" title={inv.providerName}>
+                    {inv.providerName}
+                  </span>
+                  <span aria-hidden="true" style={{ color: 'var(--text-tertiary)' }}>
+                    ·
+                  </span>
+                </>
+              ) : null}
+              <span className="num" style={{ whiteSpace: 'nowrap' }}>
+                Nr. {inv.invoiceNumber}
+              </span>
+              {showChurchPill && ruleMeta ? (
+                <span className={`pill pill-${ruleMeta.tone}`} style={{ padding: '1px 6px' }}>
+                  {ruleMeta.shortLabel}
+                </span>
+              ) : null}
+              {inv.sharedSiblingLocations.length > 0 ? (
+                <span className="pill pill-amber" style={{ padding: '1px 6px' }}>
+                  Comună pe mai multe locații
+                </span>
+              ) : null}
+              {inv.isHidden && inv.hiddenReason?.trim() ? (
+                <span className="pill pill-neutral" style={{ padding: '1px 6px' }}>
+                  {inv.hiddenReason.trim()}
+                </span>
+              ) : null}
+            </div>
+            {inv.blockingReason ? (
+              <div className="invoice-blocking-reason">{inv.blockingReason}</div>
+            ) : null}
+          </button>
+
+          {/* Dates */}
+          <div className="invoice-dates">
+            <div className="num">Emisă: {formatRoDate(inv.issueDate)}</div>
+            <div className="num invoice-date-sub">Scadentă: {formatRoDate(inv.dueDate)}</div>
+            {dueBadge ? (
+              <div style={{ marginTop: 3 }}>
+                <span className={`pill pill-${dueBadge.tone} due-relative-pill`}>
+                  {dueBadge.label}
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Amount */}
+          <div className={`invoice-amount num ${isNegative ? 'credit' : ''}`}>
+            <div>{formatRon(displayAmountBani)}</div>
+            {isPartialRow ? (
+              <div className="invoice-amount-sub num">din {formatRon(inv.sumaBani)}</div>
+            ) : null}
+          </div>
+
+          {/* Status Pill */}
+          <div>
+            {inv.isPaid ||
+            inv.classification === 'PAID' ||
+            inv.activeTransferStatus === 'COMPLETED' ? (
+              <span className="pill pill-green">Achitată</span>
+            ) : inv.activeTransferStatus ? (
+              (() => {
+                const pill = getActiveTransferPill(inv.activeTransferStatus);
+                return <span className={`pill pill-${pill.tone}`}>{pill.label}</span>;
+              })()
+            ) : (
+              <span className={`pill pill-${badge.tone}`}>{badge.label}</span>
+            )}
+          </div>
+
+          {/* Row action menu + quick hide/unhide */}
+          <div className="invoice-row-actions" onClick={(e) => e.stopPropagation()}>
+            {inv.isHidden && onSetInvoiceHidden ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ whiteSpace: 'nowrap' }}
+                title="Afișează factura din nou în liste și totaluri"
+                onClick={() => void onSetInvoiceHidden(inv.id, false)}
+              >
+                <Eye size={13} />
+                Afișează
+              </button>
+            ) : !inv.isHidden && !isHideLocked && onSetInvoiceHidden ? (
+              <button
+                type="button"
+                className="icon-btn icon-btn-subtle"
+                aria-label={`Ascunde factura ${inv.invoiceNumber}`}
+                title="Ascunde factura"
+                onClick={() => {
+                  setSelectedIds((prev) => {
+                    if (!prev.has(inv.id)) return prev;
+                    const next = new Set(prev);
+                    next.delete(inv.id);
+                    return next;
+                  });
+                  void onSetInvoiceHidden(inv.id, true, '');
+                }}
+              >
+                <EyeOff size={15} />
+              </button>
+            ) : null}
+
+            <div className="menu-wrap">
+              <button
+                type="button"
+                className={`icon-btn ${openMenu?.invoice.id === inv.id ? 'is-menu-open' : ''}`}
+                aria-label="Acțiuni factură"
+                aria-haspopup="menu"
+                aria-expanded={openMenu?.invoice.id === inv.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setOpenMenu((cur) => {
+                    if (cur?.invoice.id === inv.id) return null;
+                    const reqEligibility = evaluateCashierRequestEligibility(
+                      inv,
+                      loc,
+                      portalAccount,
+                      transfers
+                    );
+                    return {
+                      invoice: inv,
+                      anchorRect: rect,
+                      canSelect,
+                      canRequestCashier: Boolean(
+                        onRequestCashierAmount && !isPersonalLocation && reqEligibility.eligible
+                      ),
+                      isHideLocked,
+                      isPersonalLocation
+                    };
+                  });
+                }}
+              >
+                <MoreHorizontal size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Expandable invoice detail drawer */}
+        {isExpanded ? (
+          <div id={drawerId} className="invoice-drawer">
+            {/* Full untruncated church + provider names */}
+            <div className="invoice-drawer-identity">
+              <div className="invoice-drawer-identity-church">{inv.locationName}</div>
+              <div className="invoice-drawer-identity-provider">
+                {inv.providerName} · <span className="num">Nr. {inv.invoiceNumber}</span>
+              </div>
+            </div>
+
+            {/* Primary human-first summary strip */}
+            <div className="invoice-drawer-primary">
+              <div className="invoice-drawer-meta-item">
+                <span className="invoice-drawer-meta-label">Consum</span>
+                <span className="invoice-drawer-meta-value num" style={{ fontWeight: 600 }}>
+                  {summaryConsum}
+                </span>
+              </div>
+              <div className="invoice-drawer-meta-item">
+                <span className="invoice-drawer-meta-label">Perioadă</span>
+                <span className="invoice-drawer-meta-value" style={{ fontWeight: 600 }}>
+                  {summaryPeriod}
+                </span>
+              </div>
+              <div className="invoice-drawer-meta-item">
+                <span className="invoice-drawer-meta-label">Sumă</span>
+                <span className="invoice-drawer-meta-value num" style={{ fontWeight: 600 }}>
+                  {formatRon(inv.sumaBani)}
+                </span>
+              </div>
+              <div className="invoice-drawer-meta-item">
+                <span className="invoice-drawer-meta-label">Scadență</span>
+                <span className="invoice-drawer-meta-value num" style={{ fontWeight: 600 }}>
+                  {formatRoDate(inv.dueDate)}
+                </span>
+              </div>
+            </div>
+
+            {/* Line items / consumption details (strict loading / error / empty distinction) */}
+            {linesState?.status === 'loading' ? (
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Se încarcă detaliile de consum…
+              </span>
+            ) : linesState?.status === 'error' ? (
+              <div className="invoice-drawer-error" role="alert">
+                <div className="row" style={{ gap: 8 }}>
+                  <AlertTriangle size={15} color="var(--amber)" style={{ flexShrink: 0 }} />
+                  <span>Nu am putut încărca detaliile</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void fetchInvoiceLines(inv)}
+                >
+                  <RefreshCw size={13} />
+                  Reîncearcă
+                </button>
+              </div>
+            ) : cachedLines && cachedLines.length > 0 ? (
+              (() => {
+                const hasQty = cachedLines.some((l) => Boolean(l.quantity?.trim()));
+                const hasPrice = cachedLines.some((l) => Boolean(l.unitPrice?.trim()));
+                const hasVat = cachedLines.some((l) => Boolean(l.vat?.trim()));
+                const hasTotal = cachedLines.some((l) => Boolean(l.total?.trim()));
+                const hasEstimated = cachedLines.some((l) => Boolean(l.totalEstimated));
+                const hasAnyNumeric = hasQty || hasPrice || hasTotal;
+
+                return (
+                  <div className="col" style={{ gap: 8 }}>
+                    <table className="invoice-lines-table">
+                      <thead>
+                        <tr>
+                          <th>Poziție / Serviciu</th>
+                          {hasQty ? <th className="is-num">Cantitate</th> : null}
+                          {hasPrice ? <th className="is-num">Preț unitar</th> : null}
+                          {hasVat ? <th className="is-num">TVA</th> : null}
+                          {hasTotal ? <th className="is-num">Valoare</th> : null}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {cachedLines.map((line, i) => {
+                          const vatNote = formatVatIncludedNote(line.vatIncluded);
+                          return (
+                            <tr key={i}>
+                              <td>
+                                <div>{line.description || 'Poziție factură'}</div>
+                                {line.details || line.period ? (
+                                  <div className="invoice-line-sub">
+                                    {[line.details, line.period].filter(Boolean).join(' · ')}
+                                  </div>
+                                ) : null}
+                              </td>
+                              {hasQty ? (
+                                <td className="is-num num">
+                                  {line.quantity
+                                    ? `${line.quantity}${line.unit ? ` ${line.unit}` : ''}`
+                                    : '—'}
+                                </td>
+                              ) : null}
+                              {hasPrice ? (
+                                <td className="is-num num">{line.unitPrice || '—'}</td>
+                              ) : null}
+                              {hasVat ? <td className="is-num num">{line.vat || '—'}</td> : null}
+                              {hasTotal ? (
+                                <td className="is-num num" style={{ fontWeight: 600 }}>
+                                  <div>
+                                    {line.total || '—'}
+                                    {line.totalEstimated ? (
+                                      <span
+                                        className="invoice-line-est"
+                                        title="Valoare estimată din cantitate × preț unitar"
+                                      >
+                                        (est.)
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {vatNote ? (
+                                    <div className="invoice-vat-note">{vatNote}</div>
+                                  ) : null}
+                                </td>
+                              ) : null}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+
+                    {hasEstimated ? (
+                      <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                        (est.) Valoarea liniei a fost calculată estimativ din cantitate × preț
+                        unitar, deoarece portalul nu a furnizat totalul separat.
+                      </div>
+                    ) : null}
+
+                    {!hasAnyNumeric ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+                        Portalul e-utilitati a furnizat doar denumirile pozițiilor pentru această
+                        factură (total factură:{' '}
+                        <strong className="num" style={{ color: 'var(--text-secondary)' }}>
+                          {formatRon(inv.sumaBani)}
+                        </strong>
+                        ).
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()
+            ) : (
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Nu sunt detalii disponibile pe portal
+              </span>
+            )}
+
+            {/* Deterministic unusual consumption / tariff hint */}
+            {consumptionAnomaly ? (
+              <div
+                className={`callout ${
+                  consumptionAnomaly.kind === 'consumption_drop' ? 'callout-blue' : 'callout-amber'
+                } consumption-hint-callout`}
+              >
+                <AlertTriangle
+                  size={15}
+                  color={
+                    consumptionAnomaly.kind === 'consumption_drop'
+                      ? 'var(--accent)'
+                      : 'var(--amber)'
+                  }
+                  style={{ flexShrink: 0, marginTop: 1 }}
+                />
+                <div className="callout-body">
+                  <div className="callout-title" style={{ fontSize: 12.5 }}>
+                    {consumptionAnomaly.kind === 'price_increase_stable_consumption'
+                      ? 'Observație tarif'
+                      : 'Observație consum'}
+                  </div>
+                  <div className="callout-text" style={{ fontSize: 12 }}>
+                    {consumptionAnomaly.messageRo}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Folded technical details disclosure */}
+            {inv.cif ||
+            inv.destinationIban ||
+            inv.referintaConferinta ||
+            inv.sharedSiblingLocations.length > 0 ||
+            inv.opNumber ||
+            inv.opDate ? (
+              <details className="tech-disclosure invoice-tech-disclosure">
+                <summary>
+                  <span>Date tehnice</span>
+                  <ChevronDown size={13} color="var(--text-tertiary)" />
+                </summary>
+                <div className="invoice-drawer-meta">
+                  {inv.cif ? (
+                    <div className="invoice-drawer-meta-item">
+                      <span className="invoice-drawer-meta-label">CIF furnizor</span>
+                      <span className="invoice-drawer-meta-value num selectable">{inv.cif}</span>
+                    </div>
+                  ) : null}
+                  {inv.destinationIban ? (
+                    <div className="invoice-drawer-meta-item">
+                      <span className="invoice-drawer-meta-label">IBAN Conferință</span>
+                      <span className="invoice-drawer-meta-value mono selectable">
+                        {formatIban(inv.destinationIban)}
+                      </span>
+                    </div>
+                  ) : null}
+                  {inv.referintaConferinta ? (
+                    <div className="invoice-drawer-meta-item">
+                      <span className="invoice-drawer-meta-label">Referință plată</span>
+                      <span className="invoice-drawer-meta-value mono selectable">
+                        {inv.referintaConferinta}
+                      </span>
+                    </div>
+                  ) : null}
+                  {inv.sharedSiblingLocations.length > 0 ? (
+                    <div className="invoice-drawer-meta-item">
+                      <span className="invoice-drawer-meta-label">Comună cu</span>
+                      <span className="invoice-drawer-meta-value">
+                        {inv.sharedSiblingLocations
+                          .map(
+                            (cid) => locationMap.get(`${inv.portalAccountId}:${cid}`)?.name ?? cid
+                          )
+                          .join(', ')}
+                      </span>
+                    </div>
+                  ) : null}
+                  {inv.opNumber || inv.opDate ? (
+                    <div className="invoice-drawer-meta-item">
+                      <span className="invoice-drawer-meta-label">OP portal</span>
+                      <span className="invoice-drawer-meta-value num">
+                        {[inv.opNumber, inv.opDate ? formatRoDate(inv.opDate) : null]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="screen-scroll"
+      onClick={() => {
+        if (openMenu) setOpenMenu(null);
+      }}
+    >
+      <div className="screen-container">
+        {/* Imported Placeholder Account Reconnect Banner */}
+        {(snapshot.placeholderAccountsCount ?? 0) > 0 ? (
+          <div className="callout callout-amber">
+            <KeyRound size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
+            <div className="callout-body">
+              <div className="callout-title">
+                Cont importat din backup — reconectare necesară
+              </div>
+              <div className="callout-text">
+                Reconectează contul de pe muntenia.e-utilitati.ro din Setări înainte de
+                sincronizare. Toate bisericile, facturile și dovezile restaurate rămân legate și
+                intacte.
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="btn btn-amber btn-sm" onClick={onGoToSettings}>
+                  Reconectează în Setări
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Post-Restore Mandatory Sync Banner */}
+        {snapshot.postRestoreSyncRequired ? (
+          <div className="callout callout-amber">
+            <AlertTriangle size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
+            <div className="callout-body">
+              <div className="callout-title">
+                Sincronizare necesară după restaurarea backup-ului
+              </div>
+              <div className="callout-text">
+                {snapshot.postRestoreSyncReasonRo ||
+                  'Pentru a preveni plățile duble după restaurare, inițierea plăților noi este oprită temporar până actualizăm starea facturilor de pe portalul e-utilitati.'}
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="btn btn-amber btn-sm"
+                  disabled={syncing}
+                  onClick={() => void onSync()}
+                >
+                  <RefreshCw size={13} className={syncing ? 'spin' : undefined} />
+                  {syncing ? 'Se actualizează…' : 'Actualizează facturile'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Keychain Re-Auth Recovery Banner */}
+        {snapshot.needsKeychainReauth ? (
+          <div className="callout callout-amber">
+            <KeyRound size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
+            <div className="callout-body">
+              <div className="callout-title">
+                Reconfirmare necesară după actualizarea aplicației
+              </div>
+              <div className="callout-text">
+                Toate bisericile, casierii și istoricul plăților sunt în siguranță. Introdu din nou
+                parola e-utilitati și codul George în Setări pentru a continua.
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="btn btn-amber btn-sm" onClick={onGoToSettings}>
+                  Deschide Setări
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Top Reconcile / Partial-Failure Banner */}
+        <ReconcileBanner
+          items={snapshot.attentionItems}
+          busyTransferId={busyTransferId}
+          onAutoReconcile={onAutoReconcile}
+          onResumePartial={onResumePartial}
+          onManualResolve={onManualResolve}
+          onPickProofFile={onPickProofFile}
+          isDemoMode={isDemoMode}
+        />
+
+        {/* Hero Header */}
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">Facturi</h1>
+            <div className="hero-metric">
+              <span className="hero-amount num">{formatRon(snapshot.totalPayableBani)}</span>
+              <span className="hero-caption">
+                de plată · <span className="num">{payableInvoices.length}</span>{' '}
+                {payableInvoices.length === 1 ? 'factură' : 'facturi'}
+              </span>
+              {hasActiveListFilter && filter === 'payable' ? (
+                <span className="pill pill-blue num" style={{ fontSize: 12, padding: '2px 9px' }}>
+                  În filtru: {formatRon(visiblePayableTotalBani)} ({visiblePayableInvoices.length})
+                </span>
+              ) : null}
+            </div>
+            <div className="page-subtitle">
+              <span>
+                Actualizat ANAF: <strong>{formatRoDateTime(snapshot.lastAnafSyncAt)}</strong>
+              </span>
+              {!snapshot.allBalancesReconciled ? (
+                <span className="pill pill-amber">
+                  <AlertTriangle size={12} /> Sold parțial neverificat
+                </span>
+              ) : null}
+              {syncing && syncProgress ? (
+                <span className="pill pill-blue">{syncProgress.messageRo}</span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={syncing}
+              onClick={() => void onSync()}
+            >
+              <RefreshCw size={15} className={syncing ? 'spin' : undefined} />
+              {syncing ? 'Se actualizează…' : 'Actualizează facturi'}
+            </button>
+          </div>
+        </div>
+
+        {/* Calm 2-tier Toolbar: Status + Search, then Year Pills + Grouping Switch */}
+        <div className="col" style={{ gap: 10 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div className="segmented" role="tablist" aria-label="Filtrare facturi">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === 'payable'}
+                className={`segmented-btn ${filter === 'payable' ? 'active' : ''}`}
+                onClick={() => {
+                  setMonthRowLimits({});
+                  setFilter('payable');
+                }}
+              >
+                De plată ({payableInvoices.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === 'attention'}
+                className={`segmented-btn ${filter === 'attention' ? 'active' : ''}`}
+                onClick={() => {
+                  setMonthRowLimits({});
+                  setFilter('attention');
+                }}
+              >
+                Necesită verificare ({attentionOnlyCount})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === 'all'}
+                className={`segmented-btn ${filter === 'all' ? 'active' : ''}`}
+                onClick={() => {
+                  setMonthRowLimits({});
+                  setFilter('all');
+                }}
+              >
+                Toate ({visibleAllCount})
+              </button>
+              {hiddenCount > 0 || filter === 'hidden' ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === 'hidden'}
+                  className={`segmented-btn ${filter === 'hidden' ? 'active' : ''}`}
+                  onClick={() => {
+                    setMonthRowLimits({});
+                    setFilter('hidden');
+                  }}
+                >
+                  Ascunse ({hiddenCount})
+                </button>
+              ) : null}
+            </div>
+
+            <div style={{ position: 'relative', width: 250 }}>
+              <Search
+                size={14}
+                style={{
+                  position: 'absolute',
+                  left: 11,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: 'var(--text-tertiary)',
+                  pointerEvents: 'none'
+                }}
+              />
+              <input
+                type="search"
+                className="input"
+                style={{ paddingLeft: 32, height: 33, fontSize: 13 }}
+                placeholder="Caută biserică, furnizor, nr., sumă…"
+                value={search}
+                onChange={(e) => {
+                  setSearchFoldOverrides({});
+                  setMonthRowLimits({});
+                  setSearch(e.target.value);
+                }}
+              />
+            </div>
+          </div>
+
+          {statusAndSearchInvoices.length > 0 ? (
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+              {/* Year pills (shown when spanning 2+ years) */}
+              {availableYears.length >= 2 ? (
+                <div className="year-pills" role="group" aria-label="Filtrare după an">
+                  <button
+                    type="button"
+                    className={`year-pill-btn ${effectiveYearFilter === 'all' ? 'active' : ''}`}
+                    onClick={() => {
+                      setMonthRowLimits({});
+                      setYearFilter('all');
+                    }}
+                  >
+                    Toți anii
+                  </button>
+                  {availableYears.map((yr) => (
+                    <button
+                      key={yr}
+                      type="button"
+                      className={`year-pill-btn num ${effectiveYearFilter === yr ? 'active' : ''}`}
+                      onClick={() => {
+                        setMonthRowLimits({});
+                        setYearFilter(yr);
+                      }}
+                    >
+                      {yr}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div />
+              )}
+
+              {/* Grouping switch: Pe luni (default) vs Pe biserici */}
+              <div className="segmented" role="group" aria-label="Grupare facturi">
+                <button
+                  type="button"
+                  className={`segmented-btn row ${grouping === 'months' ? 'active' : ''}`}
+                  style={{ gap: 5 }}
+                  onClick={() => setGrouping('months')}
+                >
+                  <Calendar size={13} strokeWidth={1.7} />
+                  Pe luni
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn row ${grouping === 'churches' ? 'active' : ''}`}
+                  style={{ gap: 5 }}
+                  onClick={() => setGrouping('churches')}
+                >
+                  <Building2 size={13} strokeWidth={1.7} />
+                  Pe biserici
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Hidden invoices reassurance callout */}
+        {filter === 'hidden' ? (
+          <div className="callout callout-blue">
+            <EyeOff size={17} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
+            <div className="callout-body">
+              <div className="callout-title">Facturi ascunse din lista de plată și din totaluri</div>
+              <div className="callout-text">
+                Aceste facturi rămân neatinse pe portalul e-utilitati și nu sunt șterse — doar nu
+                mai intră în calculele sau plățile tale. Poți apăsa oricând „Afișează”.
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Main Content */}
+        {snapshot.portalAccounts.length === 0 && !isDemoMode ? (
+          <div className="card empty-state">
+            <div className="empty-icon">
+              <Building2 size={24} />
+            </div>
+            <h2 className="empty-title">Conectează contul tău e-utilitati</h2>
+            <p className="empty-desc">
+              Adaugă datele contului de pe muntenia.e-utilitati.ro în Setări sau explorează mai
+              întâi aplicația cu date demonstrative.
+            </p>
+            <div className="row" style={{ marginTop: 6, gap: 10 }}>
+              <button type="button" className="btn btn-primary" onClick={onGoToSettings}>
+                Configurează contul
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={onEnterDemoMode}>
+                <Sparkles size={14} /> Mod demonstrativ
+              </button>
+            </div>
+          </div>
+        ) : filteredInvoices.length === 0 ? (
+          hasActiveListFilter && tabBaseInvoices.length > 0 ? (
+            <div className="card empty-state">
+              <div className="empty-icon">
+                <Search size={24} />
+              </div>
+              <h2 className="empty-title">Niciun rezultat</h2>
+              <p className="empty-desc">
+                Nicio factură din această listă nu corespunde căutării sau filtrului de an activ.
+              </p>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setSearch('');
+                  setSearchFoldOverrides({});
+                  setMonthRowLimits({});
+                  setYearFilter('all');
+                }}
+              >
+                Șterge filtrul
+              </button>
+            </div>
+          ) : (
+            <div className="card empty-state">
+              <div className="empty-icon">
+                <CheckCircle2 size={24} color="var(--green)" />
+              </div>
+              <h2 className="empty-title">
+                {filter === 'payable'
+                  ? 'Nu ai facturi neachitate de plată'
+                  : 'Nicio factură în acest filtru'}
+              </h2>
+              <p className="empty-desc">
+                {filter === 'payable'
+                  ? 'Toate facturile eligibile sunt la zi. Apasă „Actualizează facturi” când dorești să verifici din nou portalul.'
+                  : 'Încearcă un alt filtru pentru a vedea facturile disponibile.'}
+              </p>
+            </div>
+          )
+        ) : grouping === 'months' ? (
+          /* ================= PE LUNI VIEW (DEFAULT) ================= */
+          <div className="col" style={{ gap: 18 }}>
+            {hasSearchQuery && !autoExpandAllSearchMatches ? (
+              <div className="callout callout-blue" style={{ padding: '10px 14px' }}>
+                <Search size={15} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
+                <div className="callout-body">
+                  <div className="callout-text" style={{ fontSize: 12.5 }}>
+                    <strong className="num">{filteredInvoices.length}</strong> rezultate — am
+                    deschis primele 2 luni pentru viteză. Apasă pe orice lună pentru a o deschide.
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            {groupedByYear.map((yearBucket, yearIdx) => {
+              const showYearDivider =
+                groupedByYear.length >= 2 || effectiveYearFilter !== 'all';
+              const expanded = isYearExpanded(yearBucket.year, yearIdx);
+
+              return (
+                <div key={yearBucket.year} className="year-section">
+                  {showYearDivider ? (
+                    <button
+                      type="button"
+                      className={`year-divider-btn ${expanded ? 'expanded' : ''}`}
+                      onClick={() => toggleYearSection(yearBucket.year, yearIdx)}
+                      aria-expanded={expanded}
+                    >
+                      <div className="row" style={{ gap: 8 }}>
+                        {expanded ? (
+                          <ChevronDown size={16} color="var(--text-secondary)" />
+                        ) : (
+                          <ChevronRight size={16} color="var(--text-secondary)" />
+                        )}
+                        <span className="year-title num">{yearBucket.year}</span>
+                        <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                          · <span className="num">{yearBucket.invoiceCount}</span>{' '}
+                          {yearBucket.invoiceCount === 1 ? 'factură' : 'facturi'} ·{' '}
+                          <strong className="num" style={{ color: 'var(--text-primary)' }}>
+                            {formatRon(yearBucket.subtotalBani)}
+                          </strong>
+                        </span>
+                      </div>
+                      <span
+                        className="pill pill-neutral"
+                        style={{ fontSize: 11.5, fontWeight: 500 }}
+                      >
+                        {expanded ? 'Ascunde' : 'Arată'}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {expanded ? (
+                    <div className="col" style={{ gap: 10 }}>
+                      {yearBucket.months.map((month, monthIdx) => {
+                        const eligibleInMonth = month.invoices.filter(
+                          (i) =>
+                            i.classification === 'PAYABLE' &&
+                            !i.isPaid &&
+                            !i.activeTransferId &&
+                            !i.isHidden
+                        );
+                        const allMonthSelected =
+                          eligibleInMonth.length > 0 &&
+                          eligibleInMonth.every((i) => selectedIds.has(i.id));
+                        const monthOpen = isMonthExpandedInMonthsView(
+                          yearBucket.year,
+                          yearIdx,
+                          month.monthKey,
+                          monthIdx
+                        );
+
+                        return (
+                          <section
+                            key={`${yearBucket.year}:${month.monthKey}`}
+                            className="card"
+                            style={{ overflow: 'visible' }}
+                          >
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={monthOpen}
+                              className={`card-header month-card-header ${
+                                monthOpen ? 'expanded' : 'collapsed'
+                              }`}
+                              onClick={() =>
+                                toggleMonthInMonthsView(
+                                  yearBucket.year,
+                                  yearIdx,
+                                  month.monthKey,
+                                  monthIdx
+                                )
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  toggleMonthInMonthsView(
+                                    yearBucket.year,
+                                    yearIdx,
+                                    month.monthKey,
+                                    monthIdx
+                                  );
+                                }
+                              }}
+                            >
+                              <div className="row" style={{ gap: 9, minWidth: 0 }}>
+                                {monthOpen ? (
+                                  <ChevronDown
+                                    size={15}
+                                    color="var(--text-tertiary)"
+                                    style={{ flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <ChevronRight
+                                    size={15}
+                                    color="var(--text-tertiary)"
+                                    style={{ flexShrink: 0 }}
+                                  />
+                                )}
+                                {eligibleInMonth.length > 0 ? (
+                                  <input
+                                    type="checkbox"
+                                    className="checkbox"
+                                    checked={allMonthSelected}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => {
+                                      e.stopPropagation();
+                                      toggleSelectGroup(month.invoices);
+                                    }}
+                                    aria-label={`Selectează toate facturile din ${month.monthLabel}`}
+                                  />
+                                ) : null}
+                                <div className="card-header-title">
+                                  <span>{month.monthLabel}</span>
+                                  <span className="pill pill-neutral num">
+                                    {month.invoices.length}{' '}
+                                    {month.invoices.length === 1 ? 'factură' : 'facturi'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="num" style={{ fontWeight: 700, fontSize: 14.5 }}>
+                                {formatRon(month.subtotalBani)}
+                              </div>
+                            </div>
+
+                            {monthOpen ? (() => {
+                              const bucketKey = `m:${effectiveYearFilter}:${yearBucket.year}:${month.monthKey}`;
+                              const visibleLimit = monthRowLimits[bucketKey] ?? MONTH_ROW_PAGE_SIZE;
+                              const visibleRows = month.invoices.slice(0, visibleLimit);
+                              const remainingRows = month.invoices.length - visibleRows.length;
+                              return (
+                                <div>
+                                  {visibleRows.map((inv) => renderInvoiceRow(inv, true))}
+                                  {remainingRows > 0 ? (
+                                    <div className="list-load-more-bar">
+                                      <span className="num">
+                                        Afișate {visibleRows.length} din {month.invoices.length}{' '}
+                                        facturi
+                                      </span>
+                                      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          onClick={() =>
+                                            setMonthRowLimits((prev) => ({
+                                              ...prev,
+                                              [bucketKey]: visibleLimit + MONTH_ROW_PAGE_SIZE
+                                            }))
+                                          }
+                                        >
+                                          Arată încă {Math.min(MONTH_ROW_PAGE_SIZE, remainingRows)}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn btn-ghost btn-sm"
+                                          onClick={() =>
+                                            setMonthRowLimits((prev) => ({
+                                              ...prev,
+                                              [bucketKey]: month.invoices.length
+                                            }))
+                                          }
+                                        >
+                                          Arată toate ({month.invoices.length})
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })() : null}
+                          </section>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          /* ================= PE BISERICI VIEW ================= */
+          <div className="col" style={{ gap: 14 }}>
+            {hasSearchQuery && !autoExpandAllSearchMatches ? (
+              <div className="callout callout-blue" style={{ padding: '10px 14px' }}>
+                <Search size={15} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
+                <div className="callout-body">
+                  <div className="callout-text" style={{ fontSize: 12.5 }}>
+                    <strong className="num">{filteredInvoices.length}</strong> rezultate — am
+                    deschis primele 2 biserici și primele 2 luni pentru viteză. Apasă pe orice
+                    lună pentru a o deschide.
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            {groupedByChurch.map((group, churchIdx) => {
+              const ruleMeta = group.location ? getLocationRuleMeta(group.location.rule) : null;
+              const eligibleInGroup = group.invoices.filter(
+                (i) =>
+                  i.classification === 'PAYABLE' &&
+                  !i.isPaid &&
+                  !i.activeTransferId &&
+                  !i.isHidden
+              );
+              const allGroupSelected =
+                eligibleInGroup.length > 0 &&
+                eligibleInGroup.every((i) => selectedIds.has(i.id));
+
+              return (
+                <section key={group.key} className="card" style={{ overflow: 'visible' }}>
+                  <div className="card-header">
+                    <div className="row" style={{ gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
+                      {eligibleInGroup.length > 0 ? (
+                        <input
+                          type="checkbox"
+                          className="checkbox"
+                          checked={allGroupSelected}
+                          onChange={() => toggleSelectGroup(group.invoices)}
+                          aria-label={`Selectează toate facturile pentru ${group.locationName}`}
+                        />
+                      ) : null}
+                      <div style={{ minWidth: 0 }}>
+                        <div className="card-header-title">
+                          <span>{group.locationName}</span>
+                          {ruleMeta && group.location?.rule !== 'BANK_TRANSFER' ? (
+                            <span className={`pill pill-${ruleMeta.tone}`}>
+                              {ruleMeta.shortLabel}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="card-header-meta">
+                          {group.location?.rule === 'PERSONAL_NO_CASHIER'
+                            ? 'Personal — fără trimitere la casier'
+                            : group.location?.cashierName
+                              ? `Casier: ${group.location.cashierName}`
+                              : 'Casier necompletat (configurează în Setări)'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="row" style={{ gap: 10 }}>
+                      {group.location && !group.location.balanceReconciled ? (
+                        <span className="pill pill-amber">Sold parțial neverificat</span>
+                      ) : null}
+                      <span className="num" style={{ fontWeight: 700, fontSize: 14.5 }}>
+                        {formatRon(group.subtotalBani)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div>
+                    {group.monthBuckets.map((month, monthIdx) => {
+                      const monthOpen = isMonthExpandedInChurchView(
+                        group.key,
+                        churchIdx,
+                        month.monthKey,
+                        monthIdx
+                      );
+                      const isLastCollapsed =
+                        !monthOpen && monthIdx === group.monthBuckets.length - 1;
+                      const bucketKey = `c:${effectiveYearFilter}:${group.key}:${month.monthKey}`;
+                      const visibleLimit = monthRowLimits[bucketKey] ?? MONTH_ROW_PAGE_SIZE;
+                      const visibleRows = monthOpen ? month.invoices.slice(0, visibleLimit) : [];
+                      const remainingRows = monthOpen
+                        ? month.invoices.length - visibleRows.length
+                        : 0;
+
+                      return (
+                        <div key={month.monthKey}>
+                          <button
+                            type="button"
+                            aria-expanded={monthOpen}
+                            className={`month-subheader month-subheader-btn ${
+                              isLastCollapsed ? 'last-collapsed' : ''
+                            }`}
+                            onClick={() =>
+                              toggleMonthInChurchView(
+                                group.key,
+                                churchIdx,
+                                month.monthKey,
+                                monthIdx
+                              )
+                            }
+                          >
+                            <span className="row" style={{ gap: 6 }}>
+                              {monthOpen ? (
+                                <ChevronDown size={13} color="var(--text-tertiary)" />
+                              ) : (
+                                <ChevronRight size={13} color="var(--text-tertiary)" />
+                              )}
+                              <span>
+                                {month.monthLabel} ·{' '}
+                                <span className="num">{month.invoices.length}</span>{' '}
+                                {month.invoices.length === 1 ? 'factură' : 'facturi'}
+                              </span>
+                            </span>
+                            <span className="num">{formatRon(month.subtotalBani)}</span>
+                          </button>
+                          {monthOpen ? (
+                            <>
+                              {visibleRows.map((inv) => renderInvoiceRow(inv, false))}
+                              {remainingRows > 0 ? (
+                                <div className="list-load-more-bar">
+                                  <span className="num">
+                                    Afișate {visibleRows.length} din {month.invoices.length}{' '}
+                                    facturi
+                                  </span>
+                                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-sm"
+                                      onClick={() =>
+                                        setMonthRowLimits((prev) => ({
+                                          ...prev,
+                                          [bucketKey]: visibleLimit + MONTH_ROW_PAGE_SIZE
+                                        }))
+                                      }
+                                    >
+                                      Arată încă {Math.min(MONTH_ROW_PAGE_SIZE, remainingRows)}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      onClick={() =>
+                                        setMonthRowLimits((prev) => ({
+                                          ...prev,
+                                          [bucketKey]: month.invoices.length
+                                        }))
+                                      }
+                                    >
+                                      Arată toate ({month.invoices.length})
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Floating Frosted Selection Bar (Apple Pill) */}
+      {selectedInvoices.length > 0 ? (
+        <div className="selection-bar-wrap">
+          <div className="selection-bar-anchor">
+            {selectionPopoverOpen ? (
+              <div
+                className="selection-popover"
+                role="dialog"
+                aria-label="Lista facturilor selectate"
+              >
+                <div className="selection-popover-header">
+                  <span>
+                    Facturi selectate ({selectedInvoices.length}) ·{' '}
+                    <span className="num">{formatRon(selectedTotalBani)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    aria-label="Închide lista"
+                    onClick={() => setSelectionPopoverOpen(false)}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <div className="selection-popover-list">
+                  {selectedInvoices.map((inv) => (
+                    <div key={inv.id} className="selection-popover-row">
+                      <div className="selection-popover-main">
+                        <div className="row" style={{ gap: 6, minWidth: 0 }}>
+                          <span className="selection-popover-church" title={inv.locationName}>
+                            {inv.locationName}
+                          </span>
+                          {!visibleInvoiceIdSet.has(inv.id) ? (
+                            <span
+                              className="pill pill-amber"
+                              style={{ padding: '0 6px', fontSize: 10.5, flexShrink: 0 }}
+                            >
+                              În afara filtrului
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="selection-popover-sub num" title={`${inv.providerName} · Nr. ${inv.invoiceNumber}`}>
+                          {inv.providerName} · Nr. {inv.invoiceNumber}
+                        </div>
+                      </div>
+                      <span className="selection-popover-amount num">
+                        {formatRon(inv.remainingBani)}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 24, height: 24 }}
+                        aria-label={`Scoate factura ${inv.invoiceNumber} din selecție`}
+                        onClick={() => toggleSelect(inv.id)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="selection-bar" role="toolbar" aria-label="Acțiuni facturi selectate">
+              <div className="selection-bar-summary">
+                <span className="selection-count-badge num">{selectedInvoices.length}</span>
+                {selectedOutOfFilterCount > 0 ? (
+                  <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
+                    selectate ·{' '}
+                    <span className="selection-out-of-filter num">
+                      {selectedOutOfFilterCount} în afara filtrului
+                    </span>
+                  </span>
+                ) : (
+                  <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
+                    {selectedInvoices.length === 1 ? 'factură' : 'facturi'}
+                  </span>
+                )}
+                <span style={{ color: 'var(--text-tertiary)' }}>·</span>
+                <span className="num" style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
+                  {formatRon(selectedTotalBani)}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                  aria-expanded={selectionPopoverOpen}
+                  onClick={() => setSelectionPopoverOpen((o) => !o)}
+                >
+                  Vezi lista
+                </button>
+              </div>
+
+              <div className="selection-bar-divider" aria-hidden="true" />
+
+              <div className="selection-bar-actions">
+                {onSetInvoicesHiddenBulk ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary selection-pill-btn"
+                      disabled={exceedsHideLimit}
+                      title={
+                        exceedsHideLimit
+                          ? `Poți ascunde cel mult ${MAX_HIDE_BATCH_SIZE} de facturi odată`
+                          : 'Ascunde facturile selectate'
+                      }
+                      onClick={() => {
+                        const ids = selectedInvoices.map((i) => i.id);
+                        void onSetInvoicesHiddenBulk(ids, true, '');
+                      }}
+                    >
+                      <EyeOff size={14} />
+                      Ascunde
+                    </button>
+                    {exceedsHideLimit ? (
+                      <span className="selection-limit-hint">Maxim {MAX_HIDE_BATCH_SIZE}</span>
+                    ) : null}
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-primary selection-pill-btn"
+                  disabled={exceedsPaymentLimit}
+                  title={
+                    exceedsPaymentLimit
+                      ? `Poți plăti cel mult ${MAX_PAYMENT_BATCH_SIZE} de facturi într-un lot`
+                      : 'Verifici toate datele înainte de deschiderea BCR George'
+                  }
+                  onClick={() => {
+                    const ids = selectedInvoices.map((i) => i.id);
+                    onStartPaySelected(ids);
+                  }}
+                >
+                  <CreditCard size={14} />
+                  Plătește
+                </button>
+                {exceedsPaymentLimit ? (
+                  <span className="selection-limit-hint">Maxim {MAX_PAYMENT_BATCH_SIZE}</span>
+                ) : null}
+                <button
+                  type="button"
+                  className="selection-dismiss-btn"
+                  title="Renunță la selecție"
+                  aria-label="Renunță la selecție"
+                  onClick={() => {
+                    setSelectionPopoverOpen(false);
+                    setSelectedIds(new Set());
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {openMenu
+        ? createPortal(
+            (() => {
+              const {
+                invoice: inv,
+                anchorRect,
+                canSelect,
+                canRequestCashier,
+                isHideLocked,
+                isPersonalLocation
+              } = openMenu;
+              const estimatedHeight = inv.isHidden ? 156 : 270;
+              const spaceBelow = window.innerHeight - anchorRect.bottom - 12;
+              const openUpward = spaceBelow < estimatedHeight && anchorRect.top > estimatedHeight;
+              const right = Math.max(12, window.innerWidth - anchorRect.right);
+              const popoverStyle: React.CSSProperties = openUpward
+                ? { right, bottom: Math.max(12, window.innerHeight - anchorRect.top + 6) }
+                : { right, top: Math.max(12, Math.min(anchorRect.bottom + 6, window.innerHeight - 160)) };
+
+              const closeAndClearSelection = () => {
+                setOpenMenu(null);
+                setSelectedIds((prev) => {
+                  if (!prev.has(inv.id)) return prev;
+                  const next = new Set(prev);
+                  next.delete(inv.id);
+                  return next;
+                });
+              };
+
+              return (
+                <>
+                  <div
+                    style={{ position: 'fixed', inset: 0, zIndex: 1999 }}
+                    onClick={() => setOpenMenu(null)}
+                  />
+                  <div
+                    className="menu-popover"
+                    role="menu"
+                    style={popoverStyle}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {inv.isHidden ? (
+                      <>
+                        {onSetInvoiceHidden ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              void onSetInvoiceHidden(inv.id, false);
+                            }}
+                          >
+                            <Eye size={14} />
+                            Afișează din nou
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="menu-item"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            void toggleExpandLines(inv);
+                          }}
+                        >
+                          <FileText size={14} />
+                          Vezi liniile facturii
+                        </button>
+                        <div className="menu-divider" />
+                        <button
+                          type="button"
+                          className="menu-item"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenManualAttach(inv);
+                          }}
+                        >
+                          <FileUp size={14} />
+                          Am plătit deja — atașează dovada
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {canSelect ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onStartPaySelected([inv.id]);
+                            }}
+                          >
+                            <CreditCard size={14} />
+                            Plătește asistat (BCR George)
+                          </button>
+                        ) : null}
+                        {canRequestCashier && onRequestCashierAmount ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onRequestCashierAmount(inv);
+                            }}
+                          >
+                            <MessageSquare size={14} />
+                            Solicită suma casierului
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="menu-item"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenManualAttach(inv);
+                          }}
+                        >
+                          <FileUp size={14} />
+                          Am plătit deja — atașează dovada
+                        </button>
+                        {!isPersonalLocation ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onOpenPortalAlreadyPaidCashierOnly(inv);
+                            }}
+                          >
+                            <MessageSquare size={14} />
+                            Deja pe portal — trimite casierului
+                          </button>
+                        ) : null}
+
+                        <div className="menu-divider" />
+                        <button
+                          type="button"
+                          className="menu-item"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            void toggleExpandLines(inv);
+                          }}
+                        >
+                          <FileText size={14} />
+                          Vezi liniile facturii
+                        </button>
+                        {!isHideLocked && onSetInvoiceHidden ? (
+                          <>
+                            <button
+                              type="button"
+                              className="menu-item"
+                              onClick={() => {
+                                closeAndClearSelection();
+                                void onSetInvoiceHidden(inv.id, true, 'Acoperită din avans');
+                              }}
+                            >
+                              <EyeOff size={14} />
+                              Ascunde — acoperită din avans
+                            </button>
+                            <button
+                              type="button"
+                              className="menu-item"
+                              onClick={() => {
+                                closeAndClearSelection();
+                                void onSetInvoiceHidden(
+                                  inv.id,
+                                  true,
+                                  'Biserică inactivă / nu o plătesc'
+                                );
+                              }}
+                            >
+                              <EyeOff size={14} />
+                              Ascunde — biserică inactivă
+                            </button>
+                          </>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                </>
+              );
+            })(),
+            document.body
+          )
+        : null}
+    </div>
+  );
+};

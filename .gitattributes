@@ -1,0 +1,7 @@
+* text=auto eol=lf
+selectors/* -text
+*.json text eol=lf
+*.sig -text
+*.png binary
+*.ico binary
+*.icns binary

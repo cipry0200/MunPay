@@ -1,0 +1,63 @@
+appId: ro.muntenia.utilitati
+productName: MunPay
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**/*
+  - package.json
+  - "!node_modules/@tesseract.js-data/**/*"
+extraResources:
+  - from: selectors
+    to: selectors
+    filter:
+      - "*.json"
+      - "*.sig"
+  - from: node_modules/@tesseract.js-data/ron/4.0.0_best_int
+    to: ocr
+    filter:
+      - "ron.traineddata.gz"
+  - from: node_modules/@tesseract.js-data/eng/4.0.0_best_int
+    to: ocr
+    filter:
+      - "eng.traineddata.gz"
+asarUnpack:
+  - node_modules/playwright-core/**/*
+  - node_modules/unpdf/**/*
+  - node_modules/tesseract.js/**/*
+  - node_modules/tesseract.js-core/**/*
+  - node_modules/bmp-js/**/*
+  - node_modules/idb-keyval/**/*
+  - node_modules/is-url/**/*
+  - node_modules/node-fetch/**/*
+  - node_modules/regenerator-runtime/**/*
+  - node_modules/wasm-feature-detect/**/*
+  - node_modules/zlibjs/**/*
+mac:
+  icon: build/icon.icns
+  category: public.app-category.finance
+  identity: "-"
+  hardenedRuntime: false
+  extendInfo:
+    CFBundleDisplayName: MunPay
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  artifactName: "MunPay-${version}-mac-${arch}.${ext}"
+dmg:
+  sign: false
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "MunPay-${version}-win-${arch}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

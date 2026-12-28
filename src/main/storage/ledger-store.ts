@@ -1,0 +1,2395 @@
+/**
+ * Deterministic SQLite ledger backed by built-in `node:sqlite` (`DatabaseSync`).
+ *
+ * Key invariants:
+ * - `readBigInts: true` so integer columns (including bani) never suffer IEEE-754 rounding.
+ * - `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`
+ * - Forward-only `PRAGMA user_version` migrations inside `BEGIN IMMEDIATE`,
+ *   preceded by a WAL-safe `VACUUM INTO` snapshot whenever upgrading an existing DB.
+ * - Partial UNIQUE index prevents double-payment of the same `(portal_account_id, consumption_id, invoice_id)`
+ *   except when prior attempts ended in `ABORTED`, `REJECTED_PRE_SUBMIT`, or `EXPIRED_NOT_EXECUTED`.
+ * - `UNIQUE(bank_order_id) WHERE bank_order_id IS NOT NULL` prevents linking one bank order to two invoices.
+ * - Non-destructive backup merge respects `STATUS_PROTECTION_RANK` so newer `COMPLETED` or
+ *   `UNKNOWN_PENDING_RECONCILE` rows are never regressed by older backups.
+ */
+
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import {
+  assertLegalTransition,
+  ATTENTION_STATUSES,
+  NON_LOCKING_STATUSES,
+  STATUS_PROTECTION_RANK
+} from '../../shared/fsm';
+import type {
+  AppSettings,
+  BackupImportSummary,
+  BackupMode,
+  BackupRestoreConflict,
+  CashierRequest,
+  CashierSettlement,
+  CashierSettlementAllocation,
+  ChurchLocation,
+  HiddenInvoiceRecord,
+  ImportedStatementEntry,
+  InvoiceRecord,
+  LocationRule,
+  PaymentTransfer,
+  PortalAccount,
+  ReconciliationItem,
+  TransferStatus,
+  UpdateSettingsInput
+} from '../../shared/types';
+import type {
+  BackupMergePreviewStats,
+  BackupPayload,
+  CreateTransferData,
+  ILedgerStore,
+  TransferFilter,
+  TransitionTransferPatch,
+  UpsertLocationData,
+  UpsertPortalAccountData
+} from '../interfaces';
+import {
+  computeSha256Hex,
+  detectSourcePlatform,
+  sanitizeBackupSettings,
+  sanitizeBackupTransferForExport
+} from './backup-format';
+import {
+  applyLedgerMigrations,
+  asNullableString,
+  asNumber,
+  asString,
+  DEFAULT_SETTINGS,
+  LATEST_SCHEMA_VERSION,
+  mapCashierRequestRow,
+  mapCashierSettlementAllocationRow,
+  mapCashierSettlementRow,
+  mapImportedStatementEntryRow,
+  mapInvoiceRow,
+  mapLocationRow,
+  mapPortalAccountRow,
+  mapTransferRow,
+  NON_LOCKING_SQL_LIST,
+  type SqlRow
+} from './ledger-schema';
+
+export interface LedgerStoreOptions {
+  dbPath: string;
+  backupsDir?: string;
+}
+
+export class LedgerStore implements ILedgerStore {
+  private readonly dbPath: string;
+  private readonly backupsDir: string;
+  private db: DatabaseSync | null = null;
+
+  constructor(options: LedgerStoreOptions | string) {
+    if (typeof options === 'string') {
+      this.dbPath = options;
+      this.backupsDir = join(dirname(options), 'backups');
+    } else {
+      this.dbPath = options.dbPath;
+      this.backupsDir = options.backupsDir ?? join(dirname(options.dbPath), 'backups');
+    }
+  }
+
+  open(): void {
+    if (this.db) return;
+    mkdirSync(dirname(this.dbPath), { recursive: true });
+    mkdirSync(this.backupsDir, { recursive: true });
+
+    const existed = existsSync(this.dbPath);
+    const db = new DatabaseSync(this.dbPath, { readBigInts: true });
+    this.db = db;
+
+    db.exec('PRAGMA journal_mode=WAL;');
+    db.exec('PRAGMA foreign_keys=ON;');
+    db.exec('PRAGMA busy_timeout=5000;');
+
+    const versionRow = db.prepare('PRAGMA user_version').get() as SqlRow | undefined;
+    const currentVersion = asNumber(versionRow?.user_version, 0);
+
+    if (currentVersion < LATEST_SCHEMA_VERSION) {
+      if (existed && currentVersion > 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const snapPath = join(this.backupsDir, `pre-migration-v${currentVersion}-${stamp}.sqlite`);
+        this.createWalSnapshot(snapPath);
+      }
+      this.runMigrations(currentVersion);
+    }
+
+    this.reconcileVerifiedTransfersIntoCache();
+    this.pruneSupersededFailedAttempts();
+  }
+
+  close(): void {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  private requireDb(): DatabaseSync {
+    if (!this.db) {
+      throw new Error('Baza de date nu este deschisă.');
+    }
+    return this.db;
+  }
+
+  private inTransaction<T>(fn: (db: DatabaseSync) => T): T {
+    const db = this.requireDb();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn(db);
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure when transaction is already aborted
+      }
+      throw err;
+    }
+  }
+
+  createWalSnapshot(destinationPath: string): string {
+    const db = this.requireDb();
+    mkdirSync(dirname(destinationPath), { recursive: true });
+    const escaped = destinationPath.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+    return destinationPath;
+  }
+
+  /**
+   * Alias matching the specification naming.
+   */
+  createWalSafeSnapshot(destinationPath: string): string {
+    return this.createWalSnapshot(destinationPath);
+  }
+
+  private runMigrations(fromVersion: number): void {
+    this.inTransaction((db) => {
+      applyLedgerMigrations(db, fromVersion);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Audit events
+  // -------------------------------------------------------------------------
+
+  appendAuditEvent(
+    scope: string,
+    level: 'info' | 'warn' | 'error',
+    message: string,
+    entityId?: string | null
+  ): void {
+    const db = this.requireDb();
+    db.prepare(
+      'INSERT INTO audit_events (at, scope, level, entity_id, message) VALUES (?, ?, ?, ?, ?)'
+    ).run(new Date().toISOString(), scope, level, entityId ?? null, message);
+  }
+
+  // -------------------------------------------------------------------------
+  // Portal accounts
+  // -------------------------------------------------------------------------
+
+  listPortalAccounts(): PortalAccount[] {
+    const rows = this.requireDb()
+      .prepare('SELECT * FROM portal_accounts ORDER BY created_at ASC')
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapPortalAccount(r));
+  }
+
+  getPortalAccount(id: string): PortalAccount | null {
+    const row = this.requireDb()
+      .prepare('SELECT * FROM portal_accounts WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapPortalAccount(row) : null;
+  }
+
+  upsertPortalAccount(data: UpsertPortalAccountData): PortalAccount {
+    const now = new Date().toISOString();
+    const existing = this.getPortalAccount(data.id);
+    this.requireDb()
+      .prepare(
+        `INSERT INTO portal_accounts (id, label, email, kind, last_sync_at, last_anaf_sync_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           email = excluded.email,
+           kind = excluded.kind,
+           last_sync_at = COALESCE(excluded.last_sync_at, portal_accounts.last_sync_at),
+           last_anaf_sync_at = COALESCE(excluded.last_anaf_sync_at, portal_accounts.last_anaf_sync_at),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        data.id,
+        data.label,
+        data.email,
+        data.kind,
+        data.lastSyncAt ?? existing?.lastSyncAt ?? null,
+        data.lastAnafSyncAt ?? existing?.lastAnafSyncAt ?? null,
+        existing?.createdAt ?? now,
+        now
+      );
+    return this.getPortalAccount(data.id)!;
+  }
+
+  deletePortalAccount(id: string): void {
+    this.requireDb().prepare('DELETE FROM portal_accounts WHERE id = ?').run(id);
+  }
+
+  reconnectImportedPortalAccount(input: {
+    portalAccountId: string;
+    label: string;
+    email: string;
+  }): PortalAccount {
+    const label = input.label.trim();
+    const email = input.email.trim();
+    if (!label || !email) {
+      throw new Error('Eticheta și adresa de email sunt obligatorii pentru reconectarea contului.');
+    }
+
+    const existing = this.getPortalAccount(input.portalAccountId);
+    if (!existing) {
+      throw new Error(`Contul portalului ${input.portalAccountId} nu există.`);
+    }
+    if (existing.email !== 'importat@local.invalid') {
+      throw new Error(
+        'Doar conturile importate provizoriu (importat@local.invalid) pot fi reconectate.'
+      );
+    }
+
+    const now = new Date().toISOString();
+    this.requireDb()
+      .prepare(
+        `UPDATE portal_accounts
+         SET label = ?, email = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(label, email, now, input.portalAccountId);
+
+    return this.getPortalAccount(input.portalAccountId)!;
+  }
+
+  private mapPortalAccount(row: SqlRow): PortalAccount {
+    return mapPortalAccountRow(row);
+  }
+
+  // -------------------------------------------------------------------------
+  // Locations
+  // -------------------------------------------------------------------------
+
+  listLocations(portalAccountId?: string): ChurchLocation[] {
+    const db = this.requireDb();
+    const rows = portalAccountId
+      ? (db
+          .prepare(
+            'SELECT * FROM church_locations WHERE portal_account_id = ? ORDER BY name ASC'
+          )
+          .all(portalAccountId) as SqlRow[])
+      : (db.prepare('SELECT * FROM church_locations ORDER BY name ASC').all() as SqlRow[]);
+    return rows.map((r) => this.mapLocation(r));
+  }
+
+  getLocation(portalAccountId: string, consumptionId: string): ChurchLocation | null {
+    const row = this.requireDb()
+      .prepare(
+        'SELECT * FROM church_locations WHERE portal_account_id = ? AND consumption_id = ?'
+      )
+      .get(portalAccountId, consumptionId) as SqlRow | undefined;
+    return row ? this.mapLocation(row) : null;
+  }
+
+  upsertLocationFromSync(data: UpsertLocationData): ChurchLocation {
+    const now = new Date().toISOString();
+    const existing = this.getLocation(data.portalAccountId, data.consumptionId);
+    const defaultRule: LocationRule =
+      data.rule ??
+      existing?.rule ??
+      (this.getPortalAccount(data.portalAccountId)?.kind === 'personal'
+        ? 'PERSONAL_NO_CASHIER'
+        : 'BANK_TRANSFER');
+
+    this.requireDb()
+      .prepare(
+        `INSERT INTO church_locations (
+           portal_account_id, consumption_id, name, iban, pay_enabled, pay_op_enabled,
+           rule, cashier_name, cashier_phone_e164, formality, send_reimbursement_template,
+           dashboard_balance_bani, computed_balance_bani, balance_reconciled, last_sync_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(portal_account_id, consumption_id) DO UPDATE SET
+           name = excluded.name,
+           iban = excluded.iban,
+           pay_enabled = excluded.pay_enabled,
+           pay_op_enabled = excluded.pay_op_enabled,
+           dashboard_balance_bani = excluded.dashboard_balance_bani,
+           computed_balance_bani = excluded.computed_balance_bani,
+           balance_reconciled = excluded.balance_reconciled,
+           last_sync_at = excluded.last_sync_at,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        data.portalAccountId,
+        data.consumptionId,
+        data.name,
+        data.iban,
+        data.payEnabled ? 1 : 0,
+        data.payOpEnabled ? 1 : 0,
+        defaultRule,
+        existing?.cashierName ?? '',
+        existing?.cashierPhoneE164 ?? '',
+        existing?.formality ?? 'dumneavoastra',
+        existing?.sendReimbursementTemplate ? 1 : 0,
+        BigInt(data.dashboardBalanceBani),
+        BigInt(data.computedBalanceBani),
+        data.balanceReconciled ? 1 : 0,
+        data.lastSyncAt,
+        now
+      );
+
+    return this.getLocation(data.portalAccountId, data.consumptionId)!;
+  }
+
+  updateLocationConfig(
+    portalAccountId: string,
+    consumptionId: string,
+    patch: Pick<
+      ChurchLocation,
+      'rule' | 'cashierName' | 'cashierPhoneE164' | 'formality' | 'sendReimbursementTemplate'
+    >
+  ): ChurchLocation {
+    const now = new Date().toISOString();
+    const res = this.requireDb()
+      .prepare(
+        `UPDATE church_locations
+         SET rule = ?, cashier_name = ?, cashier_phone_e164 = ?, formality = ?,
+             send_reimbursement_template = ?, updated_at = ?
+         WHERE portal_account_id = ? AND consumption_id = ?`
+      )
+      .run(
+        patch.rule,
+        patch.cashierName,
+        patch.cashierPhoneE164,
+        patch.formality,
+        patch.sendReimbursementTemplate ? 1 : 0,
+        now,
+        portalAccountId,
+        consumptionId
+      );
+    if (asNumber(res.changes, 0) === 0) {
+      throw new Error('Locația solicitată nu a fost găsită.');
+    }
+    return this.getLocation(portalAccountId, consumptionId)!;
+  }
+
+  private mapLocation(row: SqlRow): ChurchLocation {
+    return mapLocationRow(row);
+  }
+
+  // -------------------------------------------------------------------------
+  // Invoices
+  // -------------------------------------------------------------------------
+
+  replaceInvoicesForAccount(portalAccountId: string, invoices: InvoiceRecord[]): void {
+    this.inTransaction((db) => {
+      db.prepare('DELETE FROM invoices_cache WHERE portal_account_id = ?').run(portalAccountId);
+      const stmt = db.prepare(
+        `INSERT INTO invoices_cache (
+           id, portal_account_id, consumption_id, invoice_id, location_name, provider_name,
+           cif, invoice_number, referinta_conferinta, issue_date, due_date,
+           suma_bani, paid_amount_bani, remaining_bani, currency_id, paid_flag,
+           payment_status, is_paid, documents_blob_id, has_attachment, op_number, op_date,
+           classification, blocking_reason, shared_sibling_locations_json,
+           offsetting_pair_invoice_ids_json, destination_iban, pay_enabled, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      );
+      for (const inv of invoices) {
+        stmt.run(
+          inv.id,
+          inv.portalAccountId,
+          inv.consumptionId,
+          inv.invoiceId,
+          inv.locationName,
+          inv.providerName,
+          inv.cif,
+          inv.invoiceNumber,
+          inv.referintaConferinta,
+          inv.issueDate,
+          inv.dueDate,
+          BigInt(inv.sumaBani),
+          BigInt(inv.paidAmountBani),
+          BigInt(inv.remainingBani),
+          inv.currencyId,
+          inv.paidFlag ? 1 : 0,
+          inv.paymentStatus,
+          inv.isPaid ? 1 : 0,
+          inv.documentsBlobId,
+          inv.hasAttachment ? 1 : 0,
+          inv.opNumber,
+          inv.opDate,
+          inv.classification,
+          inv.blockingReason,
+          JSON.stringify(inv.sharedSiblingLocations),
+          JSON.stringify(inv.offsettingPairInvoiceIds),
+          inv.destinationIban,
+          inv.payEnabled ? 1 : 0,
+          inv.updatedAt
+        );
+      }
+    });
+  }
+
+  listInvoices(portalAccountId?: string): InvoiceRecord[] {
+    const db = this.requireDb();
+    const sql = portalAccountId
+      ? `SELECT i.*, t.id AS active_transfer_id, t.status AS active_transfer_status,
+                CASE WHEN h.invoice_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden,
+                h.reason AS hidden_reason,
+                h.hidden_at AS hidden_at
+         FROM invoices_cache i
+         LEFT JOIN payment_transfers t
+           ON t.portal_account_id = i.portal_account_id
+          AND t.consumption_id = i.consumption_id
+          AND t.invoice_id = i.invoice_id
+          AND t.status NOT IN (${NON_LOCKING_SQL_LIST})
+         LEFT JOIN hidden_invoices h
+           ON h.portal_account_id = i.portal_account_id
+          AND h.consumption_id = i.consumption_id
+          AND h.invoice_id = i.invoice_id
+         WHERE i.portal_account_id = ?
+         ORDER BY i.is_paid ASC, i.issue_date DESC, i.location_name ASC`
+      : `SELECT i.*, t.id AS active_transfer_id, t.status AS active_transfer_status,
+                CASE WHEN h.invoice_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden,
+                h.reason AS hidden_reason,
+                h.hidden_at AS hidden_at
+         FROM invoices_cache i
+         LEFT JOIN payment_transfers t
+           ON t.portal_account_id = i.portal_account_id
+          AND t.consumption_id = i.consumption_id
+          AND t.invoice_id = i.invoice_id
+          AND t.status NOT IN (${NON_LOCKING_SQL_LIST})
+         LEFT JOIN hidden_invoices h
+           ON h.portal_account_id = i.portal_account_id
+          AND h.consumption_id = i.consumption_id
+          AND h.invoice_id = i.invoice_id
+         ORDER BY i.is_paid ASC, i.issue_date DESC, i.location_name ASC`;
+
+    const rows = portalAccountId
+      ? (db.prepare(sql).all(portalAccountId) as SqlRow[])
+      : (db.prepare(sql).all() as SqlRow[]);
+    return rows.map((r) => this.mapInvoice(r));
+  }
+
+  getInvoiceByRecordId(invoiceRecordId: string): InvoiceRecord | null {
+    const row = this.requireDb()
+      .prepare(
+        `SELECT i.*, t.id AS active_transfer_id, t.status AS active_transfer_status,
+                CASE WHEN h.invoice_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden,
+                h.reason AS hidden_reason,
+                h.hidden_at AS hidden_at
+         FROM invoices_cache i
+         LEFT JOIN payment_transfers t
+           ON t.portal_account_id = i.portal_account_id
+          AND t.consumption_id = i.consumption_id
+          AND t.invoice_id = i.invoice_id
+          AND t.status NOT IN (${NON_LOCKING_SQL_LIST})
+         LEFT JOIN hidden_invoices h
+           ON h.portal_account_id = i.portal_account_id
+          AND h.consumption_id = i.consumption_id
+          AND h.invoice_id = i.invoice_id
+         WHERE i.id = ?`
+      )
+      .get(invoiceRecordId) as SqlRow | undefined;
+    return row ? this.mapInvoice(row) : null;
+  }
+
+  listHiddenInvoices(): HiddenInvoiceRecord[] {
+    const rows = this.requireDb()
+      .prepare('SELECT * FROM hidden_invoices ORDER BY hidden_at DESC')
+      .all() as SqlRow[];
+    return rows.map((r) => ({
+      portalAccountId: asString(r.portal_account_id),
+      consumptionId: asString(r.consumption_id),
+      invoiceId: asString(r.invoice_id),
+      reason: asString(r.reason),
+      hiddenAt: asString(r.hidden_at)
+    }));
+  }
+
+  setInvoiceHidden(input: {
+    portalAccountId: string;
+    consumptionId: string;
+    invoiceId: string;
+    hidden: boolean;
+    reason?: string;
+    hiddenAt?: string;
+  }): void {
+    const db = this.requireDb();
+    if (input.hidden) {
+      const hiddenAt = input.hiddenAt ?? new Date().toISOString();
+      const reason = (input.reason ?? '').trim().slice(0, 120);
+      db.prepare(
+        `INSERT INTO hidden_invoices (portal_account_id, consumption_id, invoice_id, reason, hidden_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(portal_account_id, consumption_id, invoice_id) DO UPDATE SET
+           reason = excluded.reason,
+           hidden_at = excluded.hidden_at`
+      ).run(input.portalAccountId, input.consumptionId, input.invoiceId, reason, hiddenAt);
+    } else {
+      db.prepare(
+        `DELETE FROM hidden_invoices
+         WHERE portal_account_id = ? AND consumption_id = ? AND invoice_id = ?`
+      ).run(input.portalAccountId, input.consumptionId, input.invoiceId);
+    }
+  }
+
+  markInvoicePaidFromPortalProof(input: {
+    portalAccountId: string;
+    consumptionId: string;
+    invoiceId: string;
+    documentsBlobId: string | null;
+    verifiedAt: string;
+    onlyIfUnpaid?: boolean;
+  }): void {
+    this.inTransaction((db) => {
+      const blob = input.documentsBlobId?.trim() || null;
+      const unpaidClause = input.onlyIfUnpaid ? ' AND is_paid = 0' : '';
+      db.prepare(
+        `UPDATE invoices_cache
+         SET is_paid = 1,
+             paid_flag = 1,
+             remaining_bani = 0,
+             paid_amount_bani = suma_bani,
+             documents_blob_id = COALESCE(?, documents_blob_id),
+             has_attachment = CASE WHEN ? IS NOT NULL AND ? != '' THEN 1 ELSE has_attachment END,
+             classification = 'PAID',
+             blocking_reason = NULL,
+             updated_at = ?
+         WHERE portal_account_id = ?
+           AND consumption_id = ?
+           AND invoice_id = ?${unpaidClause}`
+      ).run(
+        blob,
+        blob,
+        blob,
+        input.verifiedAt,
+        input.portalAccountId,
+        input.consumptionId,
+        input.invoiceId
+      );
+
+      const balRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(remaining_bani), 0) AS bal
+           FROM invoices_cache
+           WHERE portal_account_id = ?
+             AND consumption_id = ?
+             AND is_paid = 0`
+        )
+        .get(input.portalAccountId, input.consumptionId) as SqlRow | undefined;
+      const computedBal = typeof balRow?.bal === 'bigint' ? balRow.bal : BigInt(asString(balRow?.bal, '0'));
+      db.prepare(
+        `UPDATE church_locations
+         SET computed_balance_bani = ?,
+             updated_at = ?
+         WHERE portal_account_id = ?
+           AND consumption_id = ?`
+      ).run(computedBal, input.verifiedAt, input.portalAccountId, input.consumptionId);
+    });
+  }
+
+  private reconcileVerifiedTransfersIntoCache(): void {
+    this.inTransaction((db) => {
+      const affected = db
+        .prepare(
+          `SELECT DISTINCT i.portal_account_id, i.consumption_id
+           FROM invoices_cache i
+           INNER JOIN payment_transfers t
+             ON t.portal_account_id = i.portal_account_id
+            AND t.consumption_id = i.consumption_id
+            AND t.invoice_id = i.invoice_id
+           WHERE i.is_paid = 0
+             AND t.status IN ('PORTAL_UPLOADED', 'CASHIER_NOTIFIED', 'COMPLETED')
+             AND t.portal_verified_at IS NOT NULL`
+        )
+        .all() as SqlRow[];
+
+      if (affected.length === 0) return;
+
+      const updateRes = db
+        .prepare(
+          `UPDATE invoices_cache
+           SET is_paid = 1,
+               paid_flag = 1,
+               remaining_bani = 0,
+               paid_amount_bani = suma_bani,
+               documents_blob_id = COALESCE(
+                 (SELECT t.portal_blob_id
+                  FROM payment_transfers t
+                  WHERE t.portal_account_id = invoices_cache.portal_account_id
+                    AND t.consumption_id = invoices_cache.consumption_id
+                    AND t.invoice_id = invoices_cache.invoice_id
+                    AND t.status IN ('PORTAL_UPLOADED', 'CASHIER_NOTIFIED', 'COMPLETED')
+                    AND t.portal_verified_at IS NOT NULL
+                  ORDER BY t.updated_at DESC
+                  LIMIT 1),
+                 documents_blob_id
+               ),
+               has_attachment = 1,
+               classification = 'PAID',
+               blocking_reason = NULL,
+               updated_at = COALESCE(
+                 (SELECT t.portal_verified_at
+                  FROM payment_transfers t
+                  WHERE t.portal_account_id = invoices_cache.portal_account_id
+                    AND t.consumption_id = invoices_cache.consumption_id
+                    AND t.invoice_id = invoices_cache.invoice_id
+                    AND t.status IN ('PORTAL_UPLOADED', 'CASHIER_NOTIFIED', 'COMPLETED')
+                    AND t.portal_verified_at IS NOT NULL
+                  ORDER BY t.updated_at DESC
+                  LIMIT 1),
+                 updated_at
+               )
+           WHERE is_paid = 0
+             AND EXISTS (
+               SELECT 1
+               FROM payment_transfers t
+               WHERE t.portal_account_id = invoices_cache.portal_account_id
+                 AND t.consumption_id = invoices_cache.consumption_id
+                 AND t.invoice_id = invoices_cache.invoice_id
+                 AND t.status IN ('PORTAL_UPLOADED', 'CASHIER_NOTIFIED', 'COMPLETED')
+                 AND t.portal_verified_at IS NOT NULL
+             )`
+        )
+        .run();
+
+      if (Number(updateRes.changes) === 0) return;
+
+      const now = new Date().toISOString();
+      const balStmt = db.prepare(
+        `SELECT COALESCE(SUM(remaining_bani), 0) AS bal
+         FROM invoices_cache
+         WHERE portal_account_id = ?
+           AND consumption_id = ?
+           AND is_paid = 0`
+      );
+      const locStmt = db.prepare(
+        `UPDATE church_locations
+         SET computed_balance_bani = ?,
+             updated_at = ?
+         WHERE portal_account_id = ?
+           AND consumption_id = ?`
+      );
+
+      for (const row of affected) {
+        const portalAccountId = asString(row.portal_account_id);
+        const consumptionId = asString(row.consumption_id);
+        const balRow = balStmt.get(portalAccountId, consumptionId) as SqlRow | undefined;
+        const computedBal =
+          typeof balRow?.bal === 'bigint' ? balRow.bal : BigInt(asString(balRow?.bal, '0'));
+        locStmt.run(computedBal, now, portalAccountId, consumptionId);
+      }
+    });
+  }
+
+  private mapInvoice(row: SqlRow): InvoiceRecord {
+    return mapInvoiceRow(row);
+  }
+
+  // -------------------------------------------------------------------------
+  // Transfers (FSM + partial UNIQUE index)
+  // -------------------------------------------------------------------------
+
+  createTransfer(data: CreateTransferData): PaymentTransfer {
+    const now = new Date().toISOString();
+    this.requireDb()
+      .prepare(
+        `INSERT INTO payment_transfers (
+           id, batch_id, portal_account_id, consumption_id, invoice_id, invoice_number,
+           location_name, provider_name, issue_date, amount_bani, currency,
+           source_iban, destination_iban, beneficiary_name, payment_reference, reference_compacted,
+           status, proof_source, proof_verification_method, staging_pdf_path, archived_pdf_path, pdf_sha256, pdf_size_bytes,
+           portal_blob_id, portal_verified_at, whatsapp_template_mode, skip_whatsapp, bank_confirmed_at,
+           bank_verified_at, bank_status_evidence, bank_printed_reference, created_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,'RON',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(
+        data.id,
+        data.batchId,
+        data.portalAccountId,
+        data.consumptionId,
+        data.invoiceId,
+        data.invoiceNumber,
+        data.locationName,
+        data.providerName,
+        data.issueDate,
+        BigInt(data.amountBani),
+        data.sourceIban,
+        data.destinationIban,
+        data.beneficiaryName,
+        data.paymentReference,
+        data.referenceCompacted ? 1 : 0,
+        data.status,
+        data.proofSource ?? null,
+        data.proofVerificationMethod ?? null,
+        data.stagingPdfPath ?? null,
+        data.archivedPdfPath ?? null,
+        data.pdfSha256 ?? null,
+        data.pdfSizeBytes ?? null,
+        data.portalBlobId ?? null,
+        data.portalVerifiedAt ?? null,
+        data.whatsappTemplateMode ?? null,
+        data.skipWhatsApp ? 1 : 0,
+        data.bankConfirmedAt ?? null,
+        data.bankVerifiedAt ?? null,
+        data.bankStatusEvidence ?? null,
+        data.bankPrintedReference ?? null,
+        now,
+        now
+      );
+
+    return this.getTransfer(data.id)!;
+  }
+
+  getTransfer(transferId: string): PaymentTransfer | null {
+    const row = this.requireDb()
+      .prepare('SELECT * FROM payment_transfers WHERE id = ?')
+      .get(transferId) as SqlRow | undefined;
+    return row ? this.mapTransfer(row) : null;
+  }
+
+  getActiveTransferForInvoice(
+    portalAccountId: string,
+    consumptionId: string,
+    invoiceId: string
+  ): PaymentTransfer | null {
+    const row = this.requireDb()
+      .prepare(
+        `SELECT * FROM payment_transfers
+         WHERE portal_account_id = ? AND consumption_id = ? AND invoice_id = ?
+           AND status NOT IN (${NON_LOCKING_SQL_LIST})
+         LIMIT 1`
+      )
+      .get(portalAccountId, consumptionId, invoiceId) as SqlRow | undefined;
+    return row ? this.mapTransfer(row) : null;
+  }
+
+  listTransfers(filter: TransferFilter = {}): PaymentTransfer[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter.portalAccountId) {
+      clauses.push('portal_account_id = ?');
+      params.push(filter.portalAccountId);
+    }
+    if (filter.consumptionId) {
+      clauses.push('consumption_id = ?');
+      params.push(filter.consumptionId);
+    }
+    if (filter.month) {
+      clauses.push('substr(issue_date, 1, 7) = ?');
+      params.push(filter.month);
+    }
+    if (filter.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.requireDb()
+      .prepare(`SELECT * FROM payment_transfers ${where} ORDER BY created_at DESC`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => this.mapTransfer(r));
+  }
+
+  listAttentionItems(nowIso: string = new Date().toISOString()): ReconciliationItem[] {
+    const placeholders = ATTENTION_STATUSES.map(() => '?').join(', ');
+    const rows = this.requireDb()
+      .prepare(
+        `SELECT * FROM payment_transfers
+         WHERE status IN (${placeholders})
+         ORDER BY updated_at DESC`
+      )
+      .all(...ATTENTION_STATUSES) as SqlRow[];
+
+    const nowMs = Date.parse(nowIso);
+    return rows.map((row) => {
+      const t = this.mapTransfer(row);
+      const expiresMs = t.pushExpiresAt ? Date.parse(t.pushExpiresAt) : NaN;
+      const secondsRemaining =
+        t.status === 'UNKNOWN_PENDING_RECONCILE' && Number.isFinite(expiresMs)
+          ? Math.max(0, Math.ceil((expiresMs - nowMs) / 1000))
+          : 0;
+      const canManualResolve =
+        t.status === 'UNKNOWN_PENDING_RECONCILE' &&
+        (Number.isFinite(expiresMs) ? nowMs >= expiresMs : true);
+
+      return {
+        transferId: t.id,
+        portalAccountId: t.portalAccountId,
+        consumptionId: t.consumptionId,
+        invoiceId: t.invoiceId,
+        invoiceNumber: t.invoiceNumber,
+        locationName: t.locationName,
+        providerName: t.providerName,
+        amountBani: t.amountBani,
+        status: t.status,
+        submittedAt: t.submittedAt,
+        pushExpiresAt: t.pushExpiresAt,
+        secondsRemaining,
+        canManualResolve,
+        bankOrderId: t.bankOrderId,
+        archivedPdfPath: t.archivedPdfPath,
+        lastErrorMessageRo: t.lastErrorMessageRo
+      };
+    });
+  }
+
+  transitionTransfer(transferId: string, patch: TransitionTransferPatch): PaymentTransfer {
+    return this.inTransaction((db) => {
+      const existingRow = db
+        .prepare('SELECT * FROM payment_transfers WHERE id = ?')
+        .get(transferId) as SqlRow | undefined;
+      if (!existingRow) {
+        throw new Error(`Transferul ${transferId} nu există.`);
+      }
+      const existing = this.mapTransfer(existingRow);
+
+      if (patch.status !== existing.status) {
+        assertLegalTransition(existing.status, patch.status);
+      }
+
+      const now = new Date().toISOString();
+      const setParts: string[] = ['status = ?', 'updated_at = ?'];
+      const values: SQLInputValue[] = [patch.status, now];
+
+      const maybeSet = (col: string, val: SQLInputValue | undefined): void => {
+        if (val !== undefined) {
+          setParts.push(`${col} = ?`);
+          values.push(val);
+        }
+      };
+
+      maybeSet('source_iban', patch.sourceIban);
+      maybeSet('bank_order_id', patch.bankOrderId);
+      maybeSet('bank_printed_reference', patch.bankPrintedReference);
+      maybeSet(
+        'balance_before_bani',
+        patch.balanceBeforeBani !== undefined
+          ? patch.balanceBeforeBani === null
+            ? null
+            : BigInt(patch.balanceBeforeBani)
+          : undefined
+      );
+      maybeSet(
+        'balance_after_bani',
+        patch.balanceAfterBani !== undefined
+          ? patch.balanceAfterBani === null
+            ? null
+            : BigInt(patch.balanceAfterBani)
+          : undefined
+      );
+      maybeSet(
+        'pre_submit_order_ids_json',
+        patch.preSubmitOrderIds !== undefined ? JSON.stringify(patch.preSubmitOrderIds) : undefined
+      );
+      maybeSet('proof_source', patch.proofSource);
+      maybeSet('proof_verification_method', patch.proofVerificationMethod);
+      maybeSet('staging_pdf_path', patch.stagingPdfPath);
+      maybeSet('archived_pdf_path', patch.archivedPdfPath);
+      maybeSet('pdf_sha256', patch.pdfSha256);
+      maybeSet('pdf_size_bytes', patch.pdfSizeBytes);
+      maybeSet('portal_blob_id', patch.portalBlobId);
+      maybeSet('portal_verified_at', patch.portalVerifiedAt);
+      maybeSet('whatsapp_mode', patch.whatsappMode);
+      maybeSet('whatsapp_ack_at', patch.whatsappAckAt);
+      maybeSet('whatsapp_template_mode', patch.whatsappTemplateMode);
+      maybeSet(
+        'skip_whatsapp',
+        patch.skipWhatsApp !== undefined ? (patch.skipWhatsApp ? 1 : 0) : undefined
+      );
+      maybeSet('bank_confirmed_at', patch.bankConfirmedAt);
+      maybeSet('bank_verified_at', patch.bankVerifiedAt);
+      maybeSet('bank_status_evidence', patch.bankStatusEvidence);
+      maybeSet('submitted_at', patch.submittedAt);
+      maybeSet('push_expires_at', patch.pushExpiresAt);
+      maybeSet('last_error_code', patch.lastErrorCode);
+      maybeSet('last_error_message_ro', patch.lastErrorMessageRo);
+      maybeSet('last_error_technical', patch.lastErrorTechnical);
+
+      values.push(transferId);
+      db.prepare(`UPDATE payment_transfers SET ${setParts.join(', ')} WHERE id = ?`).run(...values);
+
+      const updatedRow = db
+        .prepare('SELECT * FROM payment_transfers WHERE id = ?')
+        .get(transferId) as SqlRow;
+      return this.mapTransfer(updatedRow);
+    });
+  }
+
+  /**
+   * Deletes a single transfer ONLY if it is strictly non-executed:
+   * `status IN ('ABORTED', 'REJECTED_PRE_SUBMIT', 'EXPIRED_NOT_EXECUTED')`
+   * AND `bank_order_id IS NULL` AND `portal_verified_at IS NULL`.
+   * Real/in-flight/completed/uploaded/reconcile rows can NEVER be deleted.
+   */
+  deleteFailedTransfer(transferId: string): boolean {
+    return this.inTransaction((db) => {
+      const existingRow = db
+        .prepare('SELECT status, bank_order_id, portal_verified_at FROM payment_transfers WHERE id = ?')
+        .get(transferId) as SqlRow | undefined;
+      if (!existingRow) {
+        return false;
+      }
+
+      const status = asString(existingRow.status) as TransferStatus;
+      const bankOrderId = asNullableString(existingRow.bank_order_id);
+      const portalVerifiedAt = asNullableString(existingRow.portal_verified_at);
+      const isNonLocking = (NON_LOCKING_STATUSES as readonly string[]).includes(status);
+
+      if (!isNonLocking || bankOrderId !== null || portalVerifiedAt !== null) {
+        throw new Error('Doar încercările neexecutate pot fi șterse din istoric.');
+      }
+
+      const res = db
+        .prepare(
+          `DELETE FROM payment_transfers
+           WHERE id = ?
+             AND status IN (${NON_LOCKING_SQL_LIST})
+             AND bank_order_id IS NULL
+             AND portal_verified_at IS NULL`
+        )
+        .run(transferId);
+
+      return asNumber(res.changes, 0) > 0;
+    });
+  }
+
+  /**
+   * Deletes all strictly non-executed failed attempts across history.
+   * Returns the number of deleted rows.
+   */
+  deleteAllNonExecutedTransfers(): number {
+    return this.inTransaction((db) => {
+      const res = db
+        .prepare(
+          `DELETE FROM payment_transfers
+           WHERE status IN (${NON_LOCKING_SQL_LIST})
+             AND bank_order_id IS NULL
+             AND portal_verified_at IS NULL`
+        )
+        .run();
+      return asNumber(res.changes, 0);
+    });
+  }
+
+  /**
+   * Removes non-executed failed attempts that have been superseded by a real
+   * succeeded transfer (`GEORGE_CONFIRMED`, `PDF_VERIFIED`, `PORTAL_UPLOADED`,
+   * `CASHIER_NOTIFIED`, or `COMPLETED`) for the same `(portal_account_id, consumption_id, invoice_id)`.
+   */
+  pruneSupersededFailedAttempts(target?: {
+    portalAccountId: string;
+    consumptionId: string;
+    invoiceId: string;
+  }): number {
+    const succeededList = `'GEORGE_CONFIRMED', 'PDF_VERIFIED', 'PORTAL_UPLOADED', 'CASHIER_NOTIFIED', 'COMPLETED'`;
+    return this.inTransaction((db) => {
+      if (target) {
+        const hasSucceeded = db
+          .prepare(
+            `SELECT 1 FROM payment_transfers
+             WHERE portal_account_id = ? AND consumption_id = ? AND invoice_id = ?
+               AND status IN (${succeededList})
+             LIMIT 1`
+          )
+          .get(target.portalAccountId, target.consumptionId, target.invoiceId);
+        if (!hasSucceeded) return 0;
+
+        const res = db
+          .prepare(
+            `DELETE FROM payment_transfers
+             WHERE portal_account_id = ? AND consumption_id = ? AND invoice_id = ?
+               AND status IN (${NON_LOCKING_SQL_LIST})
+               AND bank_order_id IS NULL
+               AND portal_verified_at IS NULL`
+          )
+          .run(target.portalAccountId, target.consumptionId, target.invoiceId);
+        return asNumber(res.changes, 0);
+      }
+
+      const res = db
+        .prepare(
+          `DELETE FROM payment_transfers AS f
+           WHERE f.status IN (${NON_LOCKING_SQL_LIST})
+             AND f.bank_order_id IS NULL
+             AND f.portal_verified_at IS NULL
+             AND EXISTS (
+               SELECT 1 FROM payment_transfers AS s
+               WHERE s.portal_account_id = f.portal_account_id
+                 AND s.consumption_id = f.consumption_id
+                 AND s.invoice_id = f.invoice_id
+                 AND s.status IN (${succeededList})
+             )`
+        )
+        .run();
+      return asNumber(res.changes, 0);
+    });
+  }
+
+  private mapTransfer(row: SqlRow): PaymentTransfer {
+    return mapTransferRow(row);
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Pastoral Cashier Ledger & Imported Statements
+  // -------------------------------------------------------------------------
+
+  upsertCashierRequest(req: CashierRequest): CashierRequest {
+    this.requireDb()
+      .prepare(
+        `INSERT INTO invoice_cashier_requests (
+           id, portal_account_id, consumption_id, invoice_record_id, invoice_id, invoice_number,
+           mode, status, requested_bani, message_text, requested_at, note, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           portal_account_id = excluded.portal_account_id,
+           consumption_id = excluded.consumption_id,
+           invoice_record_id = excluded.invoice_record_id,
+           invoice_id = excluded.invoice_id,
+           invoice_number = excluded.invoice_number,
+           mode = excluded.mode,
+           status = excluded.status,
+           requested_bani = excluded.requested_bani,
+           message_text = excluded.message_text,
+           requested_at = excluded.requested_at,
+           note = excluded.note,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        req.id,
+        req.portalAccountId,
+        req.consumptionId,
+        req.invoiceRecordId,
+        req.invoiceId,
+        req.invoiceNumber,
+        req.mode,
+        req.status,
+        BigInt(req.requestedBani),
+        req.messageText,
+        req.requestedAt,
+        req.note,
+        req.updatedAt
+      );
+
+    const row = this.requireDb()
+      .prepare('SELECT * FROM invoice_cashier_requests WHERE id = ?')
+      .get(req.id) as SqlRow;
+    return mapCashierRequestRow(row);
+  }
+
+  listCashierRequests(
+    filter: {
+      portalAccountId?: string;
+      consumptionId?: string;
+      invoiceRecordId?: string;
+    } = {}
+  ): CashierRequest[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter.portalAccountId) {
+      clauses.push('portal_account_id = ?');
+      params.push(filter.portalAccountId);
+    }
+    if (filter.consumptionId) {
+      clauses.push('consumption_id = ?');
+      params.push(filter.consumptionId);
+    }
+    if (filter.invoiceRecordId) {
+      clauses.push('invoice_record_id = ?');
+      params.push(filter.invoiceRecordId);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.requireDb()
+      .prepare(
+        `SELECT * FROM invoice_cashier_requests ${where} ORDER BY requested_at DESC, updated_at DESC, id ASC`
+      )
+      .all(...params) as SqlRow[];
+    return rows.map((r) => mapCashierRequestRow(r));
+  }
+
+  createCashierSettlement(settlement: CashierSettlement): CashierSettlement {
+    this.inTransaction((db) => {
+      db.prepare(
+        `INSERT INTO cashier_settlements (
+           id, portal_account_id, consumption_id, location_name, kind,
+           reverses_settlement_id, method, total_amount_bani, settled_at,
+           reference, note, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        settlement.id,
+        settlement.portalAccountId,
+        settlement.consumptionId,
+        settlement.locationName,
+        settlement.kind,
+        settlement.reversesSettlementId,
+        settlement.method,
+        BigInt(settlement.totalAmountBani),
+        settlement.settledAt,
+        settlement.reference,
+        settlement.note,
+        settlement.createdAt
+      );
+
+      const allocStmt = db.prepare(
+        `INSERT INTO cashier_settlement_allocations (
+           id, settlement_id, invoice_record_id, invoice_id, invoice_number, amount_bani
+         ) VALUES (?, ?, ?, ?, ?, ?)`
+      );
+      for (const alloc of settlement.allocations) {
+        allocStmt.run(
+          alloc.id,
+          settlement.id,
+          alloc.invoiceRecordId,
+          alloc.invoiceId,
+          alloc.invoiceNumber,
+          BigInt(alloc.amountBani)
+        );
+      }
+    });
+
+    return this.getCashierSettlement(settlement.id)!;
+  }
+
+  getCashierSettlement(settlementId: string): CashierSettlement | null {
+    const db = this.requireDb();
+    const row = db
+      .prepare('SELECT * FROM cashier_settlements WHERE id = ?')
+      .get(settlementId) as SqlRow | undefined;
+    if (!row) return null;
+
+    const allocRows = db
+      .prepare('SELECT * FROM cashier_settlement_allocations WHERE settlement_id = ? ORDER BY id ASC')
+      .all(settlementId) as SqlRow[];
+    return mapCashierSettlementRow(row, allocRows.map(mapCashierSettlementAllocationRow));
+  }
+
+  listCashierSettlements(
+    filter: {
+      portalAccountId?: string;
+      consumptionId?: string;
+    } = {}
+  ): CashierSettlement[] {
+    const db = this.requireDb();
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter.portalAccountId) {
+      clauses.push('portal_account_id = ?');
+      params.push(filter.portalAccountId);
+    }
+    if (filter.consumptionId) {
+      clauses.push('consumption_id = ?');
+      params.push(filter.consumptionId);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT * FROM cashier_settlements ${where} ORDER BY settled_at DESC, created_at DESC, id ASC`
+      )
+      .all(...params) as SqlRow[];
+    if (rows.length === 0) return [];
+
+    const ids = rows.map((r) => asString(r.id));
+    const placeholders = ids.map(() => '?').join(', ');
+    const allocRows = db
+      .prepare(
+        `SELECT * FROM cashier_settlement_allocations
+         WHERE settlement_id IN (${placeholders})
+         ORDER BY id ASC`
+      )
+      .all(...ids) as SqlRow[];
+
+    const allocsBySettlement = new Map<string, CashierSettlementAllocation[]>();
+    for (const ar of allocRows) {
+      const alloc = mapCashierSettlementAllocationRow(ar);
+      const bucket = allocsBySettlement.get(alloc.settlementId);
+      if (bucket) {
+        bucket.push(alloc);
+      } else {
+        allocsBySettlement.set(alloc.settlementId, [alloc]);
+      }
+    }
+
+    return rows.map((r) => mapCashierSettlementRow(r, allocsBySettlement.get(asString(r.id)) ?? []));
+  }
+
+  insertImportedStatementEntries(entries: ImportedStatementEntry[]): {
+    insertedCount: number;
+    skippedDuplicateCount: number;
+  } {
+    if (entries.length === 0) {
+      return { insertedCount: 0, skippedDuplicateCount: 0 };
+    }
+
+    let insertedCount = 0;
+    let skippedDuplicateCount = 0;
+
+    this.inTransaction((db) => {
+      const stmt = db.prepare(
+        `INSERT OR IGNORE INTO imported_statement_entries (
+           id, fingerprint, source_file_name, booking_date, amount_bani, currency,
+           direction, counterparty_name, counterparty_iban, payment_reference,
+           bank_order_id, matched_transfer_id, matched_invoice_record_id,
+           match_confidence, imported_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const entry of entries) {
+        const res = stmt.run(
+          entry.id,
+          entry.fingerprint,
+          entry.sourceFileName,
+          entry.bookingDate,
+          BigInt(entry.amountBani),
+          entry.currency,
+          entry.direction,
+          entry.counterpartyName,
+          entry.counterpartyIban,
+          entry.paymentReference,
+          entry.bankOrderId,
+          entry.matchedTransferId,
+          entry.matchedInvoiceRecordId,
+          entry.matchConfidence,
+          entry.importedAt
+        );
+        if (asNumber(res.changes, 0) > 0) {
+          insertedCount++;
+        } else {
+          skippedDuplicateCount++;
+        }
+      }
+    });
+
+    return { insertedCount, skippedDuplicateCount };
+  }
+
+  listImportedStatementEntries(): ImportedStatementEntry[] {
+    const rows = this.requireDb()
+      .prepare(
+        'SELECT * FROM imported_statement_entries ORDER BY booking_date DESC, imported_at DESC, id ASC'
+      )
+      .all() as SqlRow[];
+    return rows.map((r) => mapImportedStatementEntryRow(r));
+  }
+
+  hasArchivedPdfSha256(sha256: string): boolean {
+    const normalized = sha256.trim().toLowerCase();
+    if (!normalized) return false;
+    const row = this.requireDb()
+      .prepare('SELECT 1 FROM payment_transfers WHERE LOWER(pdf_sha256) = ? LIMIT 1')
+      .get(normalized);
+    return row !== undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // Local proof retention cleanup helpers
+  // -------------------------------------------------------------------------
+
+  listCleanupEligibleTransfers(retentionDays: number, now: Date = new Date()): PaymentTransfer[] {
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) return [];
+
+    const nowMs = now.getTime();
+    const thresholdMs = retentionDays * 86_400_000;
+    const rows = this.requireDb()
+      .prepare(
+        `SELECT * FROM payment_transfers
+         WHERE status = 'COMPLETED'
+           AND portal_blob_id IS NOT NULL AND TRIM(portal_blob_id) != ''
+           AND portal_verified_at IS NOT NULL AND TRIM(portal_verified_at) != ''
+           AND archived_pdf_path IS NOT NULL AND TRIM(archived_pdf_path) != ''
+         ORDER BY updated_at ASC`
+      )
+      .all() as SqlRow[];
+
+    const eligible: PaymentTransfer[] = [];
+    for (const row of rows) {
+      const t = this.mapTransfer(row);
+      const refIso = t.portalVerifiedAt ?? t.updatedAt;
+      let refMs = Date.parse(refIso);
+      if (!Number.isFinite(refMs)) {
+        refMs = Date.parse(t.updatedAt);
+      }
+      if (Number.isFinite(refMs) && nowMs - refMs >= thresholdMs) {
+        eligible.push(t);
+      }
+    }
+    return eligible;
+  }
+
+  clearTransferLocalPdfAfterCleanup(transferId: string): void {
+    this.requireDb()
+      .prepare('UPDATE payment_transfers SET archived_pdf_path = NULL WHERE id = ?')
+      .run(transferId);
+  }
+
+  updateTransferArchivedPdfPath(transferId: string, archivedPdfPath: string): void {
+    this.requireDb()
+      .prepare('UPDATE payment_transfers SET archived_pdf_path = ? WHERE id = ?')
+      .run(archivedPdfPath, transferId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Settings
+  // -------------------------------------------------------------------------
+
+  getSettings(): AppSettings {
+    const allowedRetention = new Set([0, 7, 30, 90]);
+    const rows = this.requireDb()
+      .prepare('SELECT key, value_json FROM app_settings')
+      .all() as SqlRow[];
+    const merged: Record<string, unknown> = {
+      ...DEFAULT_SETTINGS,
+      localProofRetentionDays: 30
+    };
+    for (const row of rows) {
+      const key = asString(row.key);
+      if (key in DEFAULT_SETTINGS || key === 'localProofRetentionDays') {
+        try {
+          merged[key] = JSON.parse(asString(row.value_json));
+        } catch {
+          // Keep default if setting row is malformed
+        }
+      }
+    }
+    const rawRetention = merged.localProofRetentionDays;
+    merged.localProofRetentionDays =
+      typeof rawRetention === 'number' && allowedRetention.has(rawRetention) ? rawRetention : 30;
+    return merged as unknown as AppSettings;
+  }
+
+  updateSettings(patch: UpdateSettingsInput): AppSettings {
+    const allowedRetention = new Set([0, 7, 30, 90]);
+    const now = new Date().toISOString();
+    this.inTransaction((db) => {
+      const stmt = db.prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      );
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) continue;
+        if (!(key in DEFAULT_SETTINGS) && key !== 'localProofRetentionDays') continue;
+        // Never allow storing secrets through app_settings
+        if (key === 'hasStoredGeorgeUserId') continue;
+        if (key === 'localProofRetentionDays') {
+          if (typeof value !== 'number' || !allowedRetention.has(value)) {
+            throw new Error(
+              'Perioada de păstrare a dovezilor locale trebuie să fie 0, 7, 30 sau 90 de zile.'
+            );
+          }
+        }
+        stmt.run(key, JSON.stringify(value), now);
+      }
+    });
+    return this.getSettings();
+  }
+
+  // -------------------------------------------------------------------------
+  // Backup export & non-destructive merge
+  // -------------------------------------------------------------------------
+
+  exportBackupPayload(options: { formatVersion?: 1 | 2; mode?: BackupMode } = {}): BackupPayload {
+    const formatVersion = options.formatVersion ?? 2;
+    const mode: BackupMode = options.mode ?? 'full';
+    const fullSettings = this.getSettings();
+    const settings: Partial<AppSettings> = {
+      ...sanitizeBackupSettings(fullSettings),
+      localProofRetentionDays: fullSettings.localProofRetentionDays
+    };
+    const locations = this.listLocations();
+    const rawTransfers = this.listTransfers();
+    const transfers = rawTransfers.map((t) => sanitizeBackupTransferForExport(t));
+
+    if (formatVersion === 1) {
+      return {
+        formatVersion: 1,
+        exportedAt: new Date().toISOString(),
+        settings,
+        locations,
+        transfers
+      };
+    }
+
+    return {
+      formatVersion: 2,
+      schemaVersion: LATEST_SCHEMA_VERSION,
+      sourcePlatform: detectSourcePlatform(),
+      mode,
+      exportedAt: new Date().toISOString(),
+      settings,
+      locations,
+      transfers,
+      documents: [],
+      cashierRequests: this.listCashierRequests(),
+      cashierSettlements: this.listCashierSettlements(),
+      importedStatementEntries: this.listImportedStatementEntries(),
+      hiddenInvoices: this.listHiddenInvoices()
+    };
+  }
+
+  private hasVerifiedLocalFile(filePath: string | null, expectedSha256: string | null): boolean {
+    if (!filePath || !existsSync(filePath)) return false;
+    if (!expectedSha256) return true;
+    try {
+      const actual = computeSha256Hex(readFileSync(filePath));
+      return actual.toLowerCase() === expectedSha256.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  private classifyIncomingTransfer(
+    db: DatabaseSync,
+    inc: PaymentTransfer
+  ):
+    | { action: 'insert'; conflicts: BackupRestoreConflict[] }
+    | { action: 'update'; existing: PaymentTransfer; conflicts: BackupRestoreConflict[] }
+    | { action: 'keep_local'; existing?: PaymentTransfer; conflicts: BackupRestoreConflict[] } {
+    const existingByIdRow = db
+      .prepare('SELECT * FROM payment_transfers WHERE id = ?')
+      .get(inc.id) as SqlRow | undefined;
+    const existingActiveRow = db
+      .prepare(
+        `SELECT * FROM payment_transfers
+         WHERE portal_account_id = ? AND consumption_id = ? AND invoice_id = ?
+           AND status NOT IN (${NON_LOCKING_SQL_LIST})
+         LIMIT 1`
+      )
+      .get(inc.portalAccountId, inc.consumptionId, inc.invoiceId) as SqlRow | undefined;
+    const existingByOrderRow = inc.bankOrderId
+      ? (db
+          .prepare('SELECT * FROM payment_transfers WHERE bank_order_id = ? LIMIT 1')
+          .get(inc.bankOrderId) as SqlRow | undefined)
+      : undefined;
+
+    const existing = existingByIdRow
+      ? this.mapTransfer(existingByIdRow)
+      : existingActiveRow
+        ? this.mapTransfer(existingActiveRow)
+        : null;
+    const orderOwner = existingByOrderRow ? this.mapTransfer(existingByOrderRow) : null;
+
+    if (!existing) {
+      if (orderOwner) {
+        return {
+          action: 'keep_local',
+          existing: orderOwner,
+          conflicts: [
+            {
+              transferId: inc.id,
+              invoiceNumber: inc.invoiceNumber,
+              locationName: inc.locationName,
+              reason: 'bank_order_mismatch',
+              localStatus: orderOwner.status,
+              incomingStatus: inc.status,
+              detailRo: `Ordinul bancar ${inc.bankOrderId} este deja asociat transferului local ${orderOwner.invoiceNumber}.`
+            }
+          ]
+        };
+      }
+      return { action: 'insert', conflicts: [] };
+    }
+
+    const conflicts: BackupRestoreConflict[] = [];
+
+    // Bank order mismatch (different non-null IDs or incoming order owned by a third row)
+    if (
+      (existing.bankOrderId && inc.bankOrderId && existing.bankOrderId !== inc.bankOrderId) ||
+      (orderOwner && orderOwner.id !== existing.id)
+    ) {
+      conflicts.push({
+        transferId: inc.id,
+        invoiceNumber: inc.invoiceNumber,
+        locationName: inc.locationName,
+        reason: 'bank_order_mismatch',
+        localStatus: existing.status,
+        incomingStatus: inc.status,
+        detailRo: `Ordin bancar diferit între baza locală (${existing.bankOrderId ?? '-'}) și backup (${inc.bankOrderId ?? '-'}).`
+      });
+    }
+
+    // Exact amount mismatch -> never silently overwrite monetary amounts
+    if (existing.amountBani !== inc.amountBani) {
+      conflicts.push({
+        transferId: inc.id,
+        invoiceNumber: inc.invoiceNumber,
+        locationName: inc.locationName,
+        reason: 'amount_mismatch',
+        localStatus: existing.status,
+        incomingStatus: inc.status,
+        detailRo: `Sumă diferită între baza locală (${existing.amountBani} bani) și backup (${inc.amountBani} bani).`
+      });
+    }
+
+    // If bank_order_mismatch or amount_mismatch occurred, always keep local untouched
+    if (conflicts.length > 0) {
+      return { action: 'keep_local', existing, conflicts };
+    }
+
+    const localRank = STATUS_PROTECTION_RANK[existing.status];
+    const incomingRank = STATUS_PROTECTION_RANK[inc.status];
+    const isProtected =
+      existing.status === 'COMPLETED' ||
+      existing.status === 'UNKNOWN_PENDING_RECONCILE' ||
+      incomingRank <= localRank;
+
+    const isDifferentTransferForSameInvoice = existing.id !== inc.id;
+
+    if (isProtected) {
+      if (isDifferentTransferForSameInvoice) {
+        conflicts.push({
+          transferId: inc.id,
+          invoiceNumber: inc.invoiceNumber,
+          locationName: inc.locationName,
+          reason: 'unique_invoice_conflict',
+          localStatus: existing.status,
+          incomingStatus: inc.status,
+          detailRo: `Factura are deja un transfer activ local (${existing.id}, stare ${existing.status}).`
+        });
+      } else if (existing.status !== inc.status) {
+        conflicts.push({
+          transferId: inc.id,
+          invoiceNumber: inc.invoiceNumber,
+          locationName: inc.locationName,
+          reason: 'local_higher_or_protected',
+          localStatus: existing.status,
+          incomingStatus: inc.status,
+          detailRo: `Înregistrarea locală (${existing.status}) este protejată sau mai avansată decât cea din backup (${inc.status}).`
+        });
+      }
+      return { action: 'keep_local', existing, conflicts };
+    }
+
+    if (isDifferentTransferForSameInvoice) {
+      conflicts.push({
+        transferId: inc.id,
+        invoiceNumber: inc.invoiceNumber,
+        locationName: inc.locationName,
+        reason: 'unique_invoice_conflict',
+        localStatus: existing.status,
+        incomingStatus: inc.status,
+        detailRo: `Transfer local (${existing.id}, ${existing.status}) actualizat la starea mai avansată din backup (${inc.status}).`
+      });
+    }
+
+    return { action: 'update', existing, conflicts };
+  }
+
+  private loadAllCashierSettlements(db: DatabaseSync): CashierSettlement[] {
+    const rows = db
+      .prepare('SELECT * FROM cashier_settlements ORDER BY settled_at DESC, created_at DESC, id ASC')
+      .all() as SqlRow[];
+    if (rows.length === 0) return [];
+
+    const allocRows = db
+      .prepare('SELECT * FROM cashier_settlement_allocations ORDER BY id ASC')
+      .all() as SqlRow[];
+    const allocsBySettlement = new Map<string, CashierSettlementAllocation[]>();
+    for (const ar of allocRows) {
+      const alloc = mapCashierSettlementAllocationRow(ar);
+      const bucket = allocsBySettlement.get(alloc.settlementId);
+      if (bucket) {
+        bucket.push(alloc);
+      } else {
+        allocsBySettlement.set(alloc.settlementId, [alloc]);
+      }
+    }
+
+    return rows.map((r) => mapCashierSettlementRow(r, allocsBySettlement.get(asString(r.id)) ?? []));
+  }
+
+  /**
+   * Pure divergent-history conflict detector shared by `previewBackupMerge` and
+   * `mergeBackupPayload`. Detects orphan/duplicate reversals, divergent settlement
+   * forks on the same invoice (different UUIDs across machines), negative projected
+   * net balances, and projected over-allocations above invoice amount.
+   */
+  private detectCashierSettlementConflicts(
+    db: DatabaseSync,
+    payload: BackupPayload
+  ): BackupRestoreConflict[] {
+    if (payload.formatVersion !== 2) return [];
+    const incomingSettlements = Array.isArray(payload.cashierSettlements)
+      ? payload.cashierSettlements
+      : [];
+    if (incomingSettlements.length === 0) return [];
+
+    const localSettlements = this.loadAllCashierSettlements(db);
+    const localIds = new Set<string>(localSettlements.map((s) => s.id));
+    const incomingIds = new Set<string>(incomingSettlements.map((s) => s.id));
+
+    const localReversalsByTarget = new Map<string, string[]>();
+    const localInvIds = new Map<string, Set<string>>();
+    const localNetByInv = new Map<string, bigint>();
+    const invoiceNumberByRecordId = new Map<string, string>();
+    const locationNameByRecordId = new Map<string, string>();
+
+    for (const s of localSettlements) {
+      if (s.kind === 'reversal' && s.reversesSettlementId) {
+        const list = localReversalsByTarget.get(s.reversesSettlementId) ?? [];
+        list.push(s.id);
+        localReversalsByTarget.set(s.reversesSettlementId, list);
+      }
+      for (const a of s.allocations ?? []) {
+        const invSet = localInvIds.get(a.invoiceRecordId) ?? new Set<string>();
+        invSet.add(s.id);
+        localInvIds.set(a.invoiceRecordId, invSet);
+        localNetByInv.set(
+          a.invoiceRecordId,
+          (localNetByInv.get(a.invoiceRecordId) ?? 0n) + BigInt(a.amountBani)
+        );
+        if (a.invoiceNumber && !invoiceNumberByRecordId.has(a.invoiceRecordId)) {
+          invoiceNumberByRecordId.set(a.invoiceRecordId, a.invoiceNumber);
+        }
+        if (s.locationName && !locationNameByRecordId.has(a.invoiceRecordId)) {
+          locationNameByRecordId.set(a.invoiceRecordId, s.locationName);
+        }
+      }
+    }
+
+    const incomingReversalsByTarget = new Map<string, string[]>();
+    const incomingInvIds = new Map<string, Set<string>>();
+    for (const inc of incomingSettlements) {
+      if (inc.kind === 'reversal' && inc.reversesSettlementId) {
+        const list = incomingReversalsByTarget.get(inc.reversesSettlementId) ?? [];
+        if (!list.includes(inc.id)) list.push(inc.id);
+        incomingReversalsByTarget.set(inc.reversesSettlementId, list);
+      }
+      for (const a of inc.allocations ?? []) {
+        const invSet = incomingInvIds.get(a.invoiceRecordId) ?? new Set<string>();
+        invSet.add(inc.id);
+        incomingInvIds.set(a.invoiceRecordId, invSet);
+        if (a.invoiceNumber && !invoiceNumberByRecordId.has(a.invoiceRecordId)) {
+          invoiceNumberByRecordId.set(a.invoiceRecordId, a.invoiceNumber);
+        }
+        if (inc.locationName && !locationNameByRecordId.has(a.invoiceRecordId)) {
+          locationNameByRecordId.set(a.invoiceRecordId, inc.locationName);
+        }
+      }
+    }
+
+    // Lookup invoice amount ceilings: invoices_cache > local transfers > incoming transfers
+    const invoiceAmountByRecordId = new Map<string, bigint>();
+    const transferStatusByRecordId = new Map<string, TransferStatus>();
+    for (const t of payload.transfers) {
+      const recId = `${t.portalAccountId}:${t.consumptionId}:${t.invoiceId}`;
+      const amt = BigInt(t.amountBani);
+      if (amt > 0n && !invoiceAmountByRecordId.has(recId)) {
+        invoiceAmountByRecordId.set(recId, amt);
+      }
+      if (!transferStatusByRecordId.has(recId)) {
+        transferStatusByRecordId.set(recId, t.status);
+      }
+    }
+
+    const localTransferRows = db
+      .prepare('SELECT portal_account_id, consumption_id, invoice_id, amount_bani, status FROM payment_transfers')
+      .all() as SqlRow[];
+    for (const row of localTransferRows) {
+      const recId = `${asString(row.portal_account_id)}:${asString(row.consumption_id)}:${asString(row.invoice_id)}`;
+      const status = asString(row.status) as TransferStatus;
+      const amt =
+        typeof row.amount_bani === 'bigint'
+          ? row.amount_bani
+          : BigInt(asString(row.amount_bani, '0'));
+      if (amt > 0n && !(NON_LOCKING_STATUSES as readonly string[]).includes(status)) {
+        invoiceAmountByRecordId.set(recId, amt);
+      } else if (amt > 0n && !invoiceAmountByRecordId.has(recId)) {
+        invoiceAmountByRecordId.set(recId, amt);
+      }
+      transferStatusByRecordId.set(recId, status);
+    }
+
+    const cacheRows = db.prepare('SELECT id, suma_bani FROM invoices_cache').all() as SqlRow[];
+    for (const row of cacheRows) {
+      const recId = asString(row.id);
+      const amt =
+        typeof row.suma_bani === 'bigint'
+          ? row.suma_bani
+          : BigInt(asString(row.suma_bani, '0'));
+      if (amt > 0n) {
+        invoiceAmountByRecordId.set(recId, amt);
+      }
+    }
+
+    const conflicts: BackupRestoreConflict[] = [];
+    const touchedInvoiceIds = new Set<string>();
+    const newIncomingNetByInv = new Map<string, bigint>();
+
+    for (const inc of incomingSettlements) {
+      if (localIds.has(inc.id)) continue; // Already exists locally (idempotent skip)
+
+      const firstAlloc = inc.allocations?.[0];
+      const fallbackInvNum =
+        inc.allocations
+          ?.map((a) => a.invoiceNumber)
+          .filter(Boolean)
+          .join(', ') ||
+        inc.reference ||
+        '-';
+      const fallbackStatus: TransferStatus =
+        (firstAlloc ? transferStatusByRecordId.get(firstAlloc.invoiceRecordId) : undefined) ??
+        'COMPLETED';
+
+      if (inc.kind === 'reversal') {
+        const targetId = inc.reversesSettlementId;
+        if (!targetId || (!localIds.has(targetId) && !incomingIds.has(targetId))) {
+          conflicts.push({
+            transferId: inc.id,
+            invoiceNumber: fallbackInvNum,
+            locationName: inc.locationName || '-',
+            reason: 'cashier_settlement_divergent',
+            localStatus: fallbackStatus,
+            incomingStatus: fallbackStatus,
+            detailRo: `Stornarea orfană (${inc.id}) face referire la o decontare inexistentă (${targetId ?? 'lipsă'}).`
+          });
+        } else {
+          const localRevs = localReversalsByTarget.get(targetId) ?? [];
+          if (localRevs.some((revId) => revId !== inc.id)) {
+            conflicts.push({
+              transferId: inc.id,
+              invoiceNumber: fallbackInvNum,
+              locationName: inc.locationName || '-',
+              reason: 'cashier_settlement_divergent',
+              localStatus: fallbackStatus,
+              incomingStatus: fallbackStatus,
+              detailRo: `Decontarea ${targetId} este deja stornată local printr-un alt identificator (${localRevs.join(', ')}).`
+            });
+          } else {
+            const incRevs = incomingReversalsByTarget.get(targetId) ?? [];
+            if (incRevs.length > 1 && incRevs[0] !== inc.id) {
+              conflicts.push({
+                transferId: inc.id,
+                invoiceNumber: fallbackInvNum,
+                locationName: inc.locationName || '-',
+                reason: 'cashier_settlement_divergent',
+                localStatus: fallbackStatus,
+                incomingStatus: fallbackStatus,
+                detailRo: `Backup-ul conține stornări duplicate pentru decontarea ${targetId} (${incRevs.join(', ')}).`
+              });
+            }
+          }
+        }
+      }
+
+      for (const a of inc.allocations ?? []) {
+        touchedInvoiceIds.add(a.invoiceRecordId);
+        newIncomingNetByInv.set(
+          a.invoiceRecordId,
+          (newIncomingNetByInv.get(a.invoiceRecordId) ?? 0n) + BigInt(a.amountBani)
+        );
+      }
+    }
+
+    for (const invoiceRecordId of touchedInvoiceIds) {
+      const invNum = invoiceNumberByRecordId.get(invoiceRecordId) ?? invoiceRecordId;
+      const locName = locationNameByRecordId.get(invoiceRecordId) ?? '-';
+      const status: TransferStatus = transferStatusByRecordId.get(invoiceRecordId) ?? 'COMPLETED';
+
+      const localSet = localInvIds.get(invoiceRecordId);
+      const incSet = incomingInvIds.get(invoiceRecordId);
+      if (localSet && localSet.size > 0) {
+        const missingFromIncoming = [...localSet].filter((id) => !incSet?.has(id));
+        if (missingFromIncoming.length > 0) {
+          conflicts.push({
+            transferId: invoiceRecordId,
+            invoiceNumber: invNum,
+            locationName: locName,
+            reason: 'cashier_settlement_divergent',
+            localStatus: status,
+            incomingStatus: status,
+            detailRo: `Istoric divergent pentru factura ${invNum}: baza locală are decontări (${missingFromIncoming.join(', ')}) absente din backup. Restaurarea a fost oprită pentru a preveni dublarea încasărilor.`
+          });
+        }
+      }
+
+      const localNet = localNetByInv.get(invoiceRecordId) ?? 0n;
+      const addedNet = newIncomingNetByInv.get(invoiceRecordId) ?? 0n;
+      const projectedNet = localNet + addedNet;
+      const invoiceAmount = invoiceAmountByRecordId.get(invoiceRecordId) ?? 0n;
+
+      if (projectedNet < 0n) {
+        conflicts.push({
+          transferId: invoiceRecordId,
+          invoiceNumber: invNum,
+          locationName: locName,
+          reason: 'cashier_settlement_divergent',
+          localStatus: status,
+          incomingStatus: status,
+          detailRo: `Soldul decontărilor pentru factura ${invNum} ar deveni negativ (${projectedNet.toString()} bani) după restaurare.`
+        });
+      } else if (invoiceAmount > 0n && projectedNet > invoiceAmount) {
+        conflicts.push({
+          transferId: invoiceRecordId,
+          invoiceNumber: invNum,
+          locationName: locName,
+          reason: 'cashier_settlement_divergent',
+          localStatus: status,
+          incomingStatus: status,
+          detailRo: `Soldul proiectat pentru factura ${invNum} (${projectedNet.toString()} bani) depășește valoarea facturii (${invoiceAmount.toString()} bani).`
+        });
+      }
+    }
+
+    return conflicts;
+  }
+
+  /**
+   * Read-only preview of what merging `payload` into the current database would do.
+   * Matches `mergeBackupPayload` classification logic exactly.
+   */
+  previewBackupMerge(payload: BackupPayload): BackupMergePreviewStats {
+    const db = this.requireDb();
+    let transfersToInsert = 0;
+    let transfersToUpdate = 0;
+    let transfersProtectedLocal = 0;
+    const conflicts: BackupRestoreConflict[] = [];
+
+    for (const inc of payload.transfers) {
+      const decision = this.classifyIncomingTransfer(db, inc);
+      if (decision.conflicts.length > 0) conflicts.push(...decision.conflicts);
+
+      if (decision.action === 'insert') {
+        transfersToInsert++;
+      } else if (decision.action === 'update') {
+        transfersToUpdate++;
+      } else {
+        transfersProtectedLocal++;
+      }
+    }
+
+    const settlementConflicts = this.detectCashierSettlementConflicts(db, payload);
+    if (settlementConflicts.length > 0) {
+      conflicts.push(...settlementConflicts);
+    }
+
+    const countsRow = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM payment_transfers) AS transfer_count,
+           (SELECT COUNT(*) FROM church_locations) AS location_count,
+           (SELECT MAX(updated_at) FROM payment_transfers) AS max_updated_at`
+      )
+      .get() as SqlRow | undefined;
+
+    const transferCount = asNumber(countsRow?.transfer_count, 0);
+    const locationCount = asNumber(countsRow?.location_count, 0);
+    const maxUpdatedAt = asNullableString(countsRow?.max_updated_at);
+
+    const localMaxMs = maxUpdatedAt ? Date.parse(maxUpdatedAt) : NaN;
+    const exportedMs = payload.exportedAt ? Date.parse(payload.exportedAt) : NaN;
+    const isOlderThanLocalHistory =
+      Number.isFinite(localMaxMs) && Number.isFinite(exportedMs) && exportedMs < localMaxMs;
+    const isFreshDevice = transferCount === 0 && locationCount === 0;
+
+    return {
+      transfersToInsert,
+      transfersToUpdate,
+      transfersProtectedLocal,
+      conflicts,
+      isOlderThanLocalHistory,
+      isFreshDevice
+    };
+  }
+
+  /**
+   * Non-destructive backup merge:
+   * - Never deletes existing rows.
+   * - Never overwrites a local transfer whose `STATUS_PROTECTION_RANK` is greater than
+   *   or equal to the incoming row (specifically protects `COMPLETED` and `UNKNOWN_PENDING_RECONCILE`).
+   * - Records explicit conflicts (`local_higher_or_protected`, `bank_order_mismatch`,
+   *   `amount_mismatch`, `unique_invoice_conflict`).
+   * - Maps restored local `archivedPdfPath` from `restoredPathByTransferId`; stores `null`
+   *   when no restored document or verified local file exists on disk (clean `D05` recovery).
+   * - Preserves existing portal accounts by inserting placeholder records only when needed for FK integrity.
+   */
+  mergeBackupData(
+    payload: BackupPayload
+  ): Omit<BackupImportSummary, 'imported' | 'safetySnapshotPath'> {
+    return this.mergeBackupPayload(payload);
+  }
+
+  mergeBackupPayload(
+    payload: BackupPayload,
+    options?: {
+      restoredPathByTransferId?: ReadonlyMap<string, string>;
+      markPostRestoreSyncRequired?: boolean;
+      postRestoreSyncReasonRo?: string | null;
+    }
+  ): Omit<BackupImportSummary, 'imported' | 'safetySnapshotPath'> {
+    let locationsMerged = 0;
+    let transfersInserted = 0;
+    let transfersUpdated = 0;
+    let transfersProtectedKept = 0;
+    const warnings: string[] = [];
+    const conflicts: BackupRestoreConflict[] = [];
+    const restoredMap = options?.restoredPathByTransferId;
+
+    this.inTransaction((db) => {
+      // Abort BEFORE mutating anything if incoming cashier settlements diverge from local history
+      const settlementConflicts = this.detectCashierSettlementConflicts(db, payload);
+      if (settlementConflicts.length > 0) {
+        const affectedInvoices = [
+          ...new Set(settlementConflicts.map((c) => c.invoiceNumber || c.transferId))
+        ].join(', ');
+        throw new Error(
+          `Restaurarea a fost oprită: există conflicte divergente în decontările cu casierul pentru facturile: ${affectedInvoices}. Reconciliați manual înainte de import.`
+        );
+      }
+
+      const now = new Date().toISOString();
+
+      // Merge safe settings without overwriting existing source IBAN if already configured locally
+      const currentSettings = this.getSettings();
+      const incomingSettings = sanitizeBackupSettings(payload.settings ?? {});
+      const settingsToApply: UpdateSettingsInput = {};
+      if (incomingSettings.proofTemplateTu) settingsToApply.proofTemplateTu = incomingSettings.proofTemplateTu;
+      if (incomingSettings.proofTemplatePolite) settingsToApply.proofTemplatePolite = incomingSettings.proofTemplatePolite;
+      if (incomingSettings.reimbursementTemplateTu) {
+        settingsToApply.reimbursementTemplateTu = incomingSettings.reimbursementTemplateTu;
+      }
+      if (incomingSettings.reimbursementTemplatePolite) {
+        settingsToApply.reimbursementTemplatePolite = incomingSettings.reimbursementTemplatePolite;
+      }
+      if (incomingSettings.advanceRequestTemplateTu) {
+        settingsToApply.advanceRequestTemplateTu = incomingSettings.advanceRequestTemplateTu;
+      }
+      if (incomingSettings.advanceRequestTemplatePolite) {
+        settingsToApply.advanceRequestTemplatePolite = incomingSettings.advanceRequestTemplatePolite;
+      }
+      if (!currentSettings.defaultSourceIban && incomingSettings.defaultSourceIban) {
+        settingsToApply.defaultSourceIban = incomingSettings.defaultSourceIban;
+        settingsToApply.defaultSourceLabel = incomingSettings.defaultSourceLabel ?? '';
+      }
+      if (incomingSettings.amountWarningBani) settingsToApply.amountWarningBani = incomingSettings.amountWarningBani;
+      if (incomingSettings.amountHardBlockBani) settingsToApply.amountHardBlockBani = incomingSettings.amountHardBlockBani;
+      if (incomingSettings.allowedConferenceIbans && incomingSettings.allowedConferenceIbans.length > 0) {
+        settingsToApply.allowedConferenceIbans = incomingSettings.allowedConferenceIbans;
+      }
+      const rawIncomingRetention = (payload.settings as Record<string, unknown> | undefined)
+        ?.localProofRetentionDays;
+      if (
+        typeof rawIncomingRetention === 'number' &&
+        (rawIncomingRetention === 0 ||
+          rawIncomingRetention === 7 ||
+          rawIncomingRetention === 30 ||
+          rawIncomingRetention === 90)
+      ) {
+        settingsToApply.localProofRetentionDays = rawIncomingRetention;
+      }
+
+      if (options?.markPostRestoreSyncRequired) {
+        settingsToApply.postRestoreSyncRequired = true;
+        settingsToApply.postRestoreSyncReasonRo =
+          options.postRestoreSyncReasonRo ??
+          'Datele au fost restaurate dintr-un backup. Sincronizați portalul și verificați eventualele dovezi lipsă înainte de a iniția plăți noi.';
+        settingsToApply.lastRestoredBackupAt = now;
+      }
+
+      const settingStmt = db.prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      );
+      for (const [k, v] of Object.entries(settingsToApply)) {
+        if (v !== undefined) settingStmt.run(k, JSON.stringify(v), now);
+      }
+
+      // Ensure FK parent portal account rows exist for imported locations
+      const ensureAccountStmt = db.prepare(
+        `INSERT OR IGNORE INTO portal_accounts (id, label, email, kind, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      );
+
+      const upsertLocStmt = db.prepare(
+        `INSERT INTO church_locations (
+           portal_account_id, consumption_id, name, iban, pay_enabled, pay_op_enabled,
+           rule, cashier_name, cashier_phone_e164, formality, send_reimbursement_template,
+           dashboard_balance_bani, computed_balance_bani, balance_reconciled, last_sync_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(portal_account_id, consumption_id) DO UPDATE SET
+           rule = excluded.rule,
+           cashier_name = CASE WHEN excluded.cashier_name != '' THEN excluded.cashier_name ELSE church_locations.cashier_name END,
+           cashier_phone_e164 = CASE WHEN excluded.cashier_phone_e164 != '' THEN excluded.cashier_phone_e164 ELSE church_locations.cashier_phone_e164 END,
+           formality = excluded.formality,
+           send_reimbursement_template = excluded.send_reimbursement_template,
+           updated_at = excluded.updated_at`
+      );
+
+      for (const loc of payload.locations) {
+        ensureAccountStmt.run(
+          loc.portalAccountId,
+          `Cont importat (${loc.portalAccountId})`,
+          'importat@local.invalid',
+          loc.rule === 'PERSONAL_NO_CASHIER' ? 'personal' : 'biserici',
+          now,
+          now
+        );
+        upsertLocStmt.run(
+          loc.portalAccountId,
+          loc.consumptionId,
+          loc.name,
+          loc.iban,
+          loc.payEnabled ? 1 : 0,
+          loc.payOpEnabled ? 1 : 0,
+          loc.rule,
+          loc.cashierName,
+          loc.cashierPhoneE164,
+          loc.formality,
+          loc.sendReimbursementTemplate ? 1 : 0,
+          BigInt(loc.dashboardBalanceBani),
+          BigInt(loc.computedBalanceBani),
+          loc.balanceReconciled ? 1 : 0,
+          loc.lastSyncAt,
+          now
+        );
+        locationsMerged++;
+      }
+
+      // Non-destructive transfer merge
+      const resolveArchivedPdfPath = (
+        inc: PaymentTransfer,
+        existing: PaymentTransfer | null
+      ): string | null => {
+        const restoredPath = restoredMap?.get(inc.id) ?? null;
+        if (restoredPath && this.hasVerifiedLocalFile(restoredPath, inc.pdfSha256)) {
+          return restoredPath;
+        }
+        if (
+          existing?.archivedPdfPath &&
+          this.hasVerifiedLocalFile(existing.archivedPdfPath, existing.pdfSha256)
+        ) {
+          return existing.archivedPdfPath;
+        }
+        if (
+          inc.archivedPdfPath &&
+          this.hasVerifiedLocalFile(inc.archivedPdfPath, inc.pdfSha256)
+        ) {
+          return inc.archivedPdfPath;
+        }
+        return null;
+      };
+
+      for (const inc of payload.transfers) {
+        const decision = this.classifyIncomingTransfer(db, inc);
+        if (decision.conflicts.length > 0) conflicts.push(...decision.conflicts);
+
+        if (decision.action === 'insert') {
+          const resolvedPdfPath = resolveArchivedPdfPath(inc, null);
+          try {
+            db.prepare(
+              `INSERT INTO payment_transfers (
+                 id, batch_id, portal_account_id, consumption_id, invoice_id, invoice_number,
+                 location_name, provider_name, issue_date, amount_bani, currency,
+                 source_iban, destination_iban, beneficiary_name, payment_reference, reference_compacted,
+                 status, bank_order_id, bank_printed_reference, balance_before_bani, balance_after_bani, pre_submit_order_ids_json,
+                 proof_source, proof_verification_method, staging_pdf_path, archived_pdf_path, pdf_sha256, pdf_size_bytes,
+                 portal_blob_id, portal_verified_at, whatsapp_mode, whatsapp_ack_at, whatsapp_template_mode, skip_whatsapp,
+                 bank_confirmed_at, bank_verified_at, bank_status_evidence,
+                 submitted_at, push_expires_at, last_error_code, last_error_message_ro,
+                 last_error_technical, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            ).run(
+              inc.id,
+              inc.batchId,
+              inc.portalAccountId,
+              inc.consumptionId,
+              inc.invoiceId,
+              inc.invoiceNumber,
+              inc.locationName,
+              inc.providerName,
+              inc.issueDate,
+              BigInt(inc.amountBani),
+              inc.currency,
+              inc.sourceIban,
+              inc.destinationIban,
+              inc.beneficiaryName,
+              inc.paymentReference,
+              inc.referenceCompacted ? 1 : 0,
+              inc.status,
+              inc.bankOrderId,
+              inc.bankPrintedReference ?? null,
+              inc.balanceBeforeBani !== null ? BigInt(inc.balanceBeforeBani) : null,
+              inc.balanceAfterBani !== null ? BigInt(inc.balanceAfterBani) : null,
+              JSON.stringify(inc.preSubmitOrderIds),
+              inc.proofSource,
+              inc.proofVerificationMethod ?? null,
+              null, // never import foreign staging paths
+              resolvedPdfPath,
+              inc.pdfSha256,
+              inc.pdfSizeBytes,
+              inc.portalBlobId,
+              inc.portalVerifiedAt,
+              inc.whatsappMode,
+              inc.whatsappAckAt,
+              inc.whatsappTemplateMode ?? null,
+              inc.skipWhatsApp || inc.whatsappMode === 'skipped_user' ? 1 : 0,
+              inc.bankConfirmedAt ?? null,
+              inc.bankVerifiedAt ?? null,
+              inc.bankStatusEvidence ?? null,
+              inc.submittedAt,
+              inc.pushExpiresAt,
+              inc.lastErrorCode,
+              inc.lastErrorMessageRo,
+              inc.lastErrorTechnical,
+              inc.createdAt,
+              inc.updatedAt
+            );
+            transfersInserted++;
+          } catch (err) {
+            warnings.push(
+              `Transferul ${inc.invoiceNumber} nu a putut fi importat (conflict unic): ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+          continue;
+        }
+
+        if (decision.action === 'keep_local') {
+          transfersProtectedKept++;
+          continue;
+        }
+
+        // Incoming is strictly further along and local isn't protected -> safe update
+        const existing = decision.existing;
+        const resolvedPdfPath = resolveArchivedPdfPath(inc, existing);
+        try {
+          db.prepare(
+            `UPDATE payment_transfers SET
+               status = ?,
+               bank_order_id = COALESCE(?, bank_order_id),
+               bank_printed_reference = COALESCE(?, bank_printed_reference),
+               balance_after_bani = COALESCE(?, balance_after_bani),
+               proof_source = COALESCE(?, proof_source),
+               proof_verification_method = COALESCE(?, proof_verification_method),
+               archived_pdf_path = ?,
+               pdf_sha256 = COALESCE(?, pdf_sha256),
+               pdf_size_bytes = COALESCE(?, pdf_size_bytes),
+               portal_blob_id = COALESCE(?, portal_blob_id),
+               portal_verified_at = COALESCE(?, portal_verified_at),
+               whatsapp_mode = COALESCE(?, whatsapp_mode),
+               whatsapp_ack_at = COALESCE(?, whatsapp_ack_at),
+               whatsapp_template_mode = COALESCE(?, whatsapp_template_mode),
+               skip_whatsapp = CASE WHEN ? = 1 THEN 1 ELSE skip_whatsapp END,
+               bank_confirmed_at = COALESCE(?, bank_confirmed_at),
+               bank_verified_at = COALESCE(?, bank_verified_at),
+               bank_status_evidence = COALESCE(?, bank_status_evidence),
+               updated_at = ?
+             WHERE id = ?`
+          ).run(
+            inc.status,
+            inc.bankOrderId,
+            inc.bankPrintedReference ?? null,
+            inc.balanceAfterBani !== null ? BigInt(inc.balanceAfterBani) : null,
+            inc.proofSource,
+            inc.proofVerificationMethod ?? null,
+            resolvedPdfPath,
+            inc.pdfSha256,
+            inc.pdfSizeBytes,
+            inc.portalBlobId,
+            inc.portalVerifiedAt,
+            inc.whatsappMode,
+            inc.whatsappAckAt,
+            inc.whatsappTemplateMode ?? null,
+            inc.skipWhatsApp || inc.whatsappMode === 'skipped_user' ? 1 : 0,
+            inc.bankConfirmedAt ?? null,
+            inc.bankVerifiedAt ?? null,
+            inc.bankStatusEvidence ?? null,
+            now,
+            existing.id
+          );
+          transfersUpdated++;
+        } catch (err) {
+          warnings.push(
+            `Transferul ${inc.invoiceNumber} nu a putut fi actualizat: ${err instanceof Error ? err.message : String(err)}`
+          );
+          transfersProtectedKept++;
+        }
+      }
+
+      // Phase 3 optional tables (100% backward-compatible with V1 and V2-v3 backups)
+      if (payload.formatVersion === 2) {
+        if (Array.isArray(payload.cashierRequests) && payload.cashierRequests.length > 0) {
+          const upsertReqStmt = db.prepare(
+            `INSERT INTO invoice_cashier_requests (
+               id, portal_account_id, consumption_id, invoice_record_id, invoice_id, invoice_number,
+               mode, status, requested_bani, message_text, requested_at, note, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               mode = excluded.mode,
+               status = excluded.status,
+               requested_bani = excluded.requested_bani,
+               message_text = excluded.message_text,
+               requested_at = excluded.requested_at,
+               note = excluded.note,
+               updated_at = excluded.updated_at
+             WHERE excluded.updated_at >= invoice_cashier_requests.updated_at`
+          );
+
+          for (const req of payload.cashierRequests) {
+            ensureAccountStmt.run(
+              req.portalAccountId,
+              `Cont importat (${req.portalAccountId})`,
+              'importat@local.invalid',
+              'biserici',
+              now,
+              now
+            );
+            upsertReqStmt.run(
+              req.id,
+              req.portalAccountId,
+              req.consumptionId,
+              req.invoiceRecordId,
+              req.invoiceId,
+              req.invoiceNumber,
+              req.mode,
+              req.status,
+              BigInt(req.requestedBani),
+              req.messageText,
+              req.requestedAt,
+              req.note ?? '',
+              req.updatedAt
+            );
+          }
+        }
+
+        if (Array.isArray(payload.cashierSettlements) && payload.cashierSettlements.length > 0) {
+          const insertSettlementStmt = db.prepare(
+            `INSERT OR IGNORE INTO cashier_settlements (
+               id, portal_account_id, consumption_id, location_name, kind,
+               reverses_settlement_id, method, total_amount_bani, settled_at,
+               reference, note, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          const insertAllocStmt = db.prepare(
+            `INSERT OR IGNORE INTO cashier_settlement_allocations (
+               id, settlement_id, invoice_record_id, invoice_id, invoice_number, amount_bani
+             ) VALUES (?, ?, ?, ?, ?, ?)`
+          );
+
+          for (const s of payload.cashierSettlements) {
+            ensureAccountStmt.run(
+              s.portalAccountId,
+              `Cont importat (${s.portalAccountId})`,
+              'importat@local.invalid',
+              'biserici',
+              now,
+              now
+            );
+            insertSettlementStmt.run(
+              s.id,
+              s.portalAccountId,
+              s.consumptionId,
+              s.locationName,
+              s.kind,
+              s.reversesSettlementId ?? null,
+              s.method,
+              BigInt(s.totalAmountBani),
+              s.settledAt,
+              s.reference ?? '',
+              s.note ?? '',
+              s.createdAt
+            );
+            if (Array.isArray(s.allocations)) {
+              for (const alloc of s.allocations) {
+                insertAllocStmt.run(
+                  alloc.id,
+                  s.id,
+                  alloc.invoiceRecordId,
+                  alloc.invoiceId,
+                  alloc.invoiceNumber,
+                  BigInt(alloc.amountBani)
+                );
+              }
+            }
+          }
+        }
+
+        if (
+          Array.isArray(payload.importedStatementEntries) &&
+          payload.importedStatementEntries.length > 0
+        ) {
+          const insertEntryStmt = db.prepare(
+            `INSERT OR IGNORE INTO imported_statement_entries (
+               id, fingerprint, source_file_name, booking_date, amount_bani, currency,
+               direction, counterparty_name, counterparty_iban, payment_reference,
+               bank_order_id, matched_transfer_id, matched_invoice_record_id,
+               match_confidence, imported_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+
+          for (const entry of payload.importedStatementEntries) {
+            insertEntryStmt.run(
+              entry.id,
+              entry.fingerprint,
+              entry.sourceFileName,
+              entry.bookingDate,
+              BigInt(entry.amountBani),
+              entry.currency || 'RON',
+              entry.direction,
+              entry.counterpartyName ?? '',
+              entry.counterpartyIban ?? '',
+              entry.paymentReference ?? '',
+              entry.bankOrderId ?? null,
+              entry.matchedTransferId ?? null,
+              entry.matchedInvoiceRecordId ?? null,
+              entry.matchConfidence,
+              entry.importedAt
+            );
+          }
+        }
+
+        if (Array.isArray(payload.hiddenInvoices) && payload.hiddenInvoices.length > 0) {
+          const insertHiddenStmt = db.prepare(
+            `INSERT OR IGNORE INTO hidden_invoices (
+               portal_account_id, consumption_id, invoice_id, reason, hidden_at
+             ) VALUES (?, ?, ?, ?, ?)`
+          );
+          for (const h of payload.hiddenInvoices) {
+            if (!h?.portalAccountId || !h?.consumptionId || !h?.invoiceId) continue;
+            insertHiddenStmt.run(
+              h.portalAccountId,
+              h.consumptionId,
+              h.invoiceId,
+              (h.reason ?? '').trim().slice(0, 120),
+              h.hiddenAt || now
+            );
+          }
+        }
+      }
+    });
+
+    return {
+      locationsMerged,
+      transfersInserted,
+      transfersUpdated,
+      transfersProtectedKept,
+      warnings,
+      conflicts,
+      formatVersion: payload.formatVersion,
+      requiresPostRestoreSync: Boolean(options?.markPostRestoreSyncRequired),
+      postRestoreSyncReasonRo: options?.markPostRestoreSyncRequired
+        ? (options.postRestoreSyncReasonRo ??
+          'Datele au fost restaurate dintr-un backup. Sincronizați portalul și verificați eventualele dovezi lipsă înainte de a iniția plăți noi.')
+        : null
+    };
+  }
+}
