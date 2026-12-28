@@ -1698,7 +1698,9 @@ describe('9. FacturiScreen expand/collapse all & OnboardingSheet Step 2 SSR chec
 
     expect(html).toContain('2. Biserici și Casieri');
     expect(html).toContain('onboard-loc-card');
-    expect(html).toContain('onboard-loc-select');
+    expect(html).not.toContain('onboard-loc-select');
+    expect(html).toContain('onboard-status-pill');
+    expect(html).toContain('Cont personal');
     expect(html).toContain('onboard-loc-grid');
     expect(html).toContain('onboard-loc-addressing');
     expect(html).toContain('2 locații');

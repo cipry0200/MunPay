@@ -90,34 +90,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {portalAccounts.length > 0 ? (
         <div className="sidebar-account-switcher no-drag" aria-label="Cont activ">
           {portalAccounts.length === 1 && activeAccount ? (
-            <div className="sidebar-account-single">
-              <div
-                className={`sidebar-account-icon ${
-                  activeAccount.kind === 'personal' ? 'personal' : ''
-                }`}
-                aria-hidden="true"
-              >
-                {activeAccount.kind === 'personal' ? (
-                  <Home size={13} strokeWidth={1.85} />
-                ) : (
-                  <Building2 size={13} strokeWidth={1.85} />
-                )}
-              </div>
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div className="sidebar-account-label">{activeAccount.label}</div>
-                <div className="sidebar-account-kind">
-                  {activeAccount.kind === 'personal' ? 'Personal' : 'Biserici / District'}
+            <div className="sidebar-account-single-wrap">
+              <div className="sidebar-account-single">
+                <div
+                  className={`sidebar-account-icon ${
+                    activeAccount.kind === 'personal' ? 'personal' : ''
+                  }`}
+                  aria-hidden="true"
+                >
+                  {activeAccount.kind === 'personal' ? (
+                    <Home size={13} strokeWidth={1.85} />
+                  ) : (
+                    <Building2 size={13} strokeWidth={1.85} />
+                  )}
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="sidebar-account-label">{activeAccount.label}</div>
+                  <div className="sidebar-account-kind">
+                    {activeAccount.kind === 'personal' ? 'Personal' : 'Biserici / District'}
+                  </div>
                 </div>
               </div>
               {onAddPortalAccount ? (
                 <button
                   type="button"
-                  className="icon-btn sidebar-account-add-btn"
+                  className="sidebar-account-add-row"
                   onClick={onAddPortalAccount}
-                  title="Adaugă alt cont (ex. Personal / Casă parohială)"
-                  aria-label="Adaugă alt cont"
+                  title={
+                    activeAccount.kind === 'personal'
+                      ? 'Adaugă și contul bisericilor (district)'
+                      : 'Adaugă și contul personal (Casă Parohială)'
+                  }
                 >
-                  <Plus size={14} strokeWidth={1.9} />
+                  <Plus size={13} strokeWidth={2} />
+                  <span>
+                    {activeAccount.kind === 'personal'
+                      ? 'Adaugă cont biserici'
+                      : 'Adaugă cont personal'}
+                  </span>
                 </button>
               ) : null}
             </div>

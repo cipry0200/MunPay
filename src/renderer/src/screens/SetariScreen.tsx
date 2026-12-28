@@ -47,10 +47,7 @@ function formatBytesRo(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
 }
-import {
-  getLocationRuleMeta,
-  splitFriendlyError
-} from '@renderer/src/utils/formatters';
+import { splitFriendlyError } from '@renderer/src/utils/formatters';
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 
@@ -159,7 +156,7 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
   useEffect(() => {
     if (autoOpenAddPortalToken > 0) {
       setEditingPortalId(null);
-      setPortalLabel('');
+      setPortalLabel(defaultNewPortalKind === 'personal' ? 'Casa Parohială' : '');
       setPortalEmail('');
       setPortalPassword('');
       setPortalError(null);
@@ -304,7 +301,16 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
 
   async function saveLocation(loc: ChurchLocation) {
     if (!locDraft) return;
-    if (locDraft.cashierPhone.trim() && !isValidRoPhone(locDraft.cashierPhone)) {
+    const ownerAccount = portalAccounts.find((a) => a.id === loc.portalAccountId);
+    const isPersonalAccount = ownerAccount?.kind === 'personal';
+    const finalRule: LocationRule =
+      locDraft.rule === 'SKIP_EXTERNAL_FUND'
+        ? 'SKIP_EXTERNAL_FUND'
+        : isPersonalAccount
+          ? 'PERSONAL_NO_CASHIER'
+          : 'BANK_TRANSFER';
+    const needsCashier = finalRule === 'BANK_TRANSFER';
+    if (needsCashier && locDraft.cashierPhone.trim() && !isValidRoPhone(locDraft.cashierPhone)) {
       setLocError('Numărul WhatsApp trebuie să fie un mobil românesc valid (ex: 0740 123 456).');
       return;
     }
@@ -314,9 +320,9 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
       await onUpdateLocation({
         portalAccountId: loc.portalAccountId,
         consumptionId: loc.consumptionId,
-        rule: locDraft.rule,
-        cashierName: locDraft.cashierName.trim(),
-        cashierPhone: locDraft.cashierPhone.trim(),
+        rule: finalRule,
+        cashierName: needsCashier ? locDraft.cashierName.trim() : '',
+        cashierPhone: needsCashier ? locDraft.cashierPhone.trim() : '',
         formality: locDraft.formality,
         sendReimbursementTemplate: locDraft.sendReimbursementTemplate
       });
@@ -517,7 +523,7 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
               className="btn btn-secondary btn-sm"
               onClick={() => {
                 setEditingPortalId(null);
-                setPortalLabel('');
+                setPortalLabel(defaultNewPortalKind === 'personal' ? 'Casa Parohială' : '');
                 setPortalEmail('');
                 setPortalPassword('');
                 setPortalError(null);
@@ -917,14 +923,22 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                 .map((loc, idx, arr) => {
                 const key = `${loc.portalAccountId}:${loc.consumptionId}`;
                 const isOpen = expandedLocKey === key && locDraft !== null;
-                const ruleMeta = getLocationRuleMeta(loc.rule);
                 const ownerAccount = portalAccounts.find((a) => a.id === loc.portalAccountId);
+                const isPersonalAccount = ownerAccount?.kind === 'personal';
+                const isPersonalRow = isPersonalAccount || loc.rule === 'PERSONAL_NO_CASHIER';
+                const isExternalFundRow = loc.rule === 'SKIP_EXTERNAL_FUND';
                 const showAccountHeader =
                   portalAccounts.length >= 2 &&
                   (idx === 0 || arr[idx - 1]!.portalAccountId !== loc.portalAccountId);
 
                 return (
-                  <div key={key} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
+                  <div
+                    key={key}
+                    style={{
+                      borderBottom:
+                        idx < arr.length - 1 ? '1px solid var(--border-hairline)' : 'none'
+                    }}
+                  >
                     {showAccountHeader && ownerAccount ? (
                       <div
                         style={{
@@ -956,17 +970,17 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                         <div style={{ minWidth: 0 }}>
                           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                             <span className="settings-row-title">{loc.name}</span>
-                            <span className={`pill pill-${ruleMeta.tone}`}>
-                              {ruleMeta.shortLabel}
-                            </span>
+                            {isExternalFundRow ? (
+                              <span className="pill pill-neutral">Alt fond</span>
+                            ) : isPersonalRow ? (
+                              <span className="pill pill-neutral">Personal</span>
+                            ) : null}
                           </div>
                           <div className="settings-row-desc">
-                            {loc.rule === 'PERSONAL_NO_CASHIER' ||
-                            portalAccounts.find((a) => a.id === loc.portalAccountId)?.kind ===
-                              'personal'
-                              ? 'Fără trimitere către casier'
-                              : loc.rule === 'SKIP_EXTERNAL_FUND'
-                                ? 'Exclusă din totalul „De plată”'
+                            {isExternalFundRow
+                              ? 'Exclusă din totalul „De plată”'
+                              : isPersonalRow
+                                ? 'Fără trimitere către casier'
                                 : loc.cashierName
                                   ? `${loc.cashierName}${
                                       loc.cashierPhoneE164
@@ -991,32 +1005,17 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                         }}
                         className="col"
                       >
-                        <div className="field">
-                          <label className="field-label">Regulă locație</label>
-                          <select
-                            className="select"
-                            value={
-                              locDraft.rule === 'TRACK_ADVANCE' ? 'BANK_TRANSFER' : locDraft.rule
-                            }
-                            onChange={(e) =>
-                              setLocDraft({
-                                ...locDraft,
-                                rule: e.target.value as LocationRule
-                              })
-                            }
-                          >
-                            <option value="BANK_TRANSFER">Plătesc și anunț casierul</option>
-                            <option value="PERSONAL_NO_CASHIER">Uz personal (fără casier)</option>
-                            <option value="SKIP_EXTERNAL_FUND">
-                              Plătit din alt fond (nu intră la mine)
-                            </option>
-                          </select>
-                          <span className="field-hint">
-                            {getLocationRuleMeta(locDraft.rule).description}
-                          </span>
-                        </div>
-
-                        {locDraft.rule === 'BANK_TRANSFER' ? (
+                        {isPersonalAccount ? (
+                          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                            Cont personal — facturile se achită direct din contul tău, fără
+                            trimitere către casier.
+                          </div>
+                        ) : locDraft.rule === 'SKIP_EXTERNAL_FUND' ? (
+                          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                            Facturile acestei locații rămân vizibile pentru informare, dar sunt
+                            excluse din totalul „De plată” și din plățile prin BCR George.
+                          </div>
+                        ) : (
                           <>
                             <div className="grid-2">
                               <div className="field">
@@ -1086,7 +1085,35 @@ export const SetariScreen: React.FC<SetariScreenProps> = ({
                               </label>
                             </div>
                           </>
-                        ) : null}
+                        )}
+
+                        <div
+                          style={{
+                            paddingTop: 10,
+                            borderTop: '1px solid var(--border-hairline)'
+                          }}
+                        >
+                          <label className="row" style={{ cursor: 'pointer', gap: 8 }}>
+                            <input
+                              type="checkbox"
+                              className="checkbox"
+                              checked={locDraft.rule === 'SKIP_EXTERNAL_FUND'}
+                              onChange={(e) =>
+                                setLocDraft({
+                                  ...locDraft,
+                                  rule: e.target.checked
+                                    ? 'SKIP_EXTERNAL_FUND'
+                                    : isPersonalAccount
+                                      ? 'PERSONAL_NO_CASHIER'
+                                      : 'BANK_TRANSFER'
+                                })
+                              }
+                            />
+                            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                              Plătită din alt fond (exclude întreaga locație din „De plată”)
+                            </span>
+                          </label>
+                        </div>
 
                         {locError ? (
                           <div style={{ fontSize: 12.5, color: 'var(--red)' }}>{locError}</div>

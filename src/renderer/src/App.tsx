@@ -2920,7 +2920,9 @@ export const App: React.FC = () => {
         });
         showToast(
           hidden
-            ? 'Factura a fost ascunsă (mod demonstrativ). O găsești în fila „Ascunse”.'
+            ? reason === 'Plătită din alt fond'
+              ? 'Factura a fost marcată „Plătită din alt fond” (mod demonstrativ). O găsești în fila „Ascunse”.'
+              : 'Factura a fost ascunsă (mod demonstrativ). O găsești în fila „Ascunse”.'
             : 'Factura este din nou vizibilă (mod demonstrativ).'
         );
         return;
@@ -2930,7 +2932,9 @@ export const App: React.FC = () => {
       await refreshRealState();
       showToast(
         hidden
-          ? 'Factura a fost ascunsă din totaluri și plăți. O găsești oricând în fila „Ascunse”.'
+          ? reason === 'Plătită din alt fond'
+            ? 'Factura a fost marcată „Plătită din alt fond” și scoasă din „De plată”. O găsești oricând în fila „Ascunse”.'
+            : 'Factura a fost ascunsă din totaluri și plăți. O găsești oricând în fila „Ascunse”.'
           : 'Factura a fost readusă în listele active.'
       );
     },
@@ -3549,7 +3553,7 @@ export const App: React.FC = () => {
                 label,
                 email,
                 password,
-                kind
+                kind: existingAcc?.kind ?? kind
               });
               if (!(existingChurch && kind === 'personal')) {
                 const nextCfg = await window.api.updateSettings({

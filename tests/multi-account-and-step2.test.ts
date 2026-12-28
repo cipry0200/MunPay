@@ -5,7 +5,7 @@
  * hard-block, per-account source IBAN isolation, and simplified Onboarding Step 2.
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -357,6 +357,8 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
       })
     );
     expect(html1).toContain('sidebar-account-single');
+    expect(html1).toContain('sidebar-account-add-row');
+    expect(html1).toContain('Adaugă cont personal');
     expect(html1).toContain('District Nord');
 
     const html2 = renderToStaticMarkup(
@@ -388,7 +390,7 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
     expect(html3).toContain('<optgroup label="Personal">');
   });
 
-  it('renders simplified OnboardingSheet Step 2 with 3 clear options, no TRACK_ADVANCE, and hides cashier fields for SKIP_EXTERNAL_FUND', () => {
+  it('renders clean Apple-style OnboardingSheet Step 2 with zero dropdowns, compact personal/external-fund cards, and external-fund action in Facturi menu', () => {
     const locations: ChurchLocation[] = [
       {
         portalAccountId: 'acc_district',
@@ -425,11 +427,30 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
         balanceReconciled: true,
         lastSyncAt: '2026-12-28T10:00:00.000Z',
         updatedAt: '2026-12-28T10:00:00.000Z'
+      },
+      {
+        portalAccountId: 'acc_personal',
+        consumptionId: '201',
+        name: 'Casa Parohială',
+        iban: MUNTENIA_CONFERENCE_IBAN,
+        payEnabled: true,
+        payOpEnabled: false,
+        rule: 'PERSONAL_NO_CASHIER',
+        cashierName: 'Personal Hidden',
+        cashierPhoneE164: '+40740000111',
+        formality: 'tu',
+        sendReimbursementTemplate: false,
+        dashboardBalanceBani: '0',
+        computedBalanceBani: '0',
+        balanceReconciled: true,
+        lastSyncAt: '2026-12-28T10:00:00.000Z',
+        updatedAt: '2026-12-28T10:00:00.000Z'
       }
     ];
 
     const html = renderToStaticMarkup(
       React.createElement(OnboardingSheet, {
+        portalAccounts: [SYNTH_CHURCH_ACCOUNT, SYNTH_PERSONAL_ACCOUNT],
         locations,
         initialStep: 2,
         settings: {
@@ -462,17 +483,50 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
       })
     );
 
-    expect(html).toContain('Plătesc și anunț casierul');
-    expect(html).toContain('Uz personal (fără casier)');
-    expect(html).toContain('Plătit din alt fond (nu intră la mine)');
+    // Zero <select> dropdowns and zero old rule labels
+    expect(html).not.toContain('<select');
+    expect(html).not.toContain('onboard-loc-select');
+    expect(html).not.toContain('Plătesc și anunț casierul');
+    expect(html).not.toContain('Uz personal (fără casier)');
+    expect(html).not.toContain('Plătit din alt fond (nu intră la mine)');
     expect(html).not.toContain('TRACK_ADVANCE');
     expect(html).not.toContain('Evidență avans');
-    // Cashier fields rendered ONLY ONCE (for Biserica Normală, NOT for Librăria Externă!)
+
+    // Clean Apple Settings cards, symmetry & compact non-cashier variants
+    expect(html).toContain('onboard-loc-card');
+    expect(html).toContain('onboard-loc-card is-compact');
+    expect(html).toContain('onboard-loc-grid');
+    expect(html).toContain('onboard-loc-addressing');
+    expect(html).toContain('onboard-status-pill is-filled');
+    expect(html).toContain('Completat');
+    expect(html).toContain('Cont personal');
+    expect(html).toContain('Alt fond');
+    expect(html).toContain('Per-tu (Salut!)');
+    expect(html).toContain('Politețe (Bună ziua!)');
+
+    // Cashier fields rendered ONLY ONCE (for Biserica Normală, NOT for Librăria Externă or Casa Parohială!)
     expect(html.match(/Nume casier/g)?.length).toBe(1);
     expect(html).not.toContain('Should Be Hidden');
+    expect(html).not.toContain('Personal Hidden');
+
+    // SetariScreen removes the 3-option location rule dropdown; FacturiScreen exposes external-fund menu action
+    const setariSrc = readFileSync(
+      join(process.cwd(), 'src/renderer/src/screens/SetariScreen.tsx'),
+      'utf8'
+    );
+    expect(setariSrc).not.toContain('Regulă locație');
+    expect(setariSrc).not.toContain('Plătesc și anunț casierul');
+    expect(setariSrc).toContain('Plătită din alt fond (exclude întreaga locație din „De plată”)');
+
+    const facturiSrc = readFileSync(
+      join(process.cwd(), 'src/renderer/src/screens/FacturiScreen.tsx'),
+      'utf8'
+    );
+    expect(facturiSrc).toContain('Plătită din alt fond (Conferință / alt cont)');
+    expect(facturiSrc).toContain("onSetInvoiceHidden(inv.id, true, 'Plătită din alt fond')");
   });
 
-  it('renders OnboardingSheet Step 1 with 1-vs-2 account selector and dual stage 2 escape hatch', () => {
+  it('renders clean single-account OnboardingSheet Step 1 with calm personal-account hint and preserves re-entry chips', () => {
     const baseSettings = {
       defaultSourceIban: '',
       defaultSourceLabel: '',
@@ -509,13 +563,20 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
         onEnterDemoMode: () => {}
       })
     );
-    expect(htmlStep1Single).toContain('Câte conturi e-utilitati vrei să conectezi?');
-    expect(htmlStep1Single).toContain('Un singur cont');
-    expect(htmlStep1Single).toContain('Două conturi (District + Personal)');
+    expect(htmlStep1Single).toContain('value="Districtul meu"');
+    expect(htmlStep1Single).toContain('onboard-personal-hint');
+    expect(htmlStep1Single).toContain('+ Adaugă cont personal');
+    expect(htmlStep1Single).toContain('Casă Parohială');
     expect(htmlStep1Single).toContain('Conectează și continuă');
     expect(htmlStep1Single).toContain('Configurez mai târziu');
+    expect(htmlStep1Single).not.toContain('Câte conturi e-utilitati vrei să conectezi?');
+    expect(htmlStep1Single).not.toContain('Două conturi (District + Personal)');
+    expect(htmlStep1Single).not.toContain('1A. Cont Biserici / District');
+    expect(htmlStep1Single).not.toContain('1B. Cont Personal / Casă Parohială');
+    expect(htmlStep1Single).not.toContain('Continui doar cu 1 cont');
+    expect(htmlStep1Single).not.toContain('Tip cont');
 
-    const htmlStep1DualStage2 = renderToStaticMarkup(
+    const htmlStep1Reentry = renderToStaticMarkup(
       React.createElement(OnboardingSheet, {
         portalAccounts: [SYNTH_CHURCH_ACCOUNT],
         locations: [
@@ -539,8 +600,6 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
           }
         ],
         initialStep: 1,
-        initialSetupMode: 'dual',
-        initialAccountStage: 'second',
         settings: baseSettings,
         syncProgress: null,
         onSavePortalAndSync: async () => {},
@@ -550,13 +609,9 @@ describe('Sidebar switcher & OnboardingSheet Step 2 SSR checks', () => {
         onEnterDemoMode: () => {}
       })
     );
-    expect(htmlStep1DualStage2).toContain('onboard-connected-chip');
-    expect(htmlStep1DualStage2).toContain('District Nord');
-    expect(htmlStep1DualStage2).toContain('1A. Cont Biserici / District');
-    expect(htmlStep1DualStage2).toContain('1B. Cont Personal / Casă Parohială');
-    expect(htmlStep1DualStage2).toContain('value="Casa Parohială"');
-    expect(htmlStep1DualStage2).toContain('Continui doar cu 1 cont');
-    expect(htmlStep1DualStage2).toContain('Conectează contul 2 și continuă');
+    expect(htmlStep1Reentry).toContain('onboard-connected-chip');
+    expect(htmlStep1Reentry).toContain('District Nord');
+    expect(htmlStep1Reentry).toContain('Continuă la biserici');
   });
 
   it('groups OnboardingSheet Step 2 locations by account when 2 accounts exist and hides personal cashier fields', () => {

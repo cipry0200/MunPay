@@ -15,6 +15,7 @@ import {
   FileText,
   FileUp,
   KeyRound,
+  Landmark,
   MessageSquare,
   MoreHorizontal,
   RefreshCw,
@@ -2481,7 +2482,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 canAllocateAdvance,
                 canUseAsAdvanceSource
               } = openMenu;
-              const estimatedHeight = inv.isHidden ? 156 : 270;
+              const estimatedHeight = inv.isHidden ? 156 : 316;
               const spaceBelow = window.innerHeight - anchorRect.bottom - 12;
               const openUpward = spaceBelow < estimatedHeight && anchorRect.top > estimatedHeight;
               const right = Math.max(12, window.innerWidth - anchorRect.right);
@@ -2644,21 +2645,34 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                           </button>
                         ) : null}
                         {!isHideLocked && onSetInvoiceHidden ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              closeAndClearSelection();
-                              void onSetInvoiceHidden(
-                                inv.id,
-                                true,
-                                'Biserică inactivă / nu o plătesc'
-                              );
-                            }}
-                          >
-                            <EyeOff size={14} />
-                            Ascunde — biserică inactivă
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="menu-item"
+                              onClick={() => {
+                                closeAndClearSelection();
+                                void onSetInvoiceHidden(inv.id, true, 'Plătită din alt fond');
+                              }}
+                            >
+                              <Landmark size={14} />
+                              Plătită din alt fond (Conferință / alt cont)
+                            </button>
+                            <button
+                              type="button"
+                              className="menu-item"
+                              onClick={() => {
+                                closeAndClearSelection();
+                                void onSetInvoiceHidden(
+                                  inv.id,
+                                  true,
+                                  'Biserică inactivă / nu o plătesc'
+                                );
+                              }}
+                            >
+                              <EyeOff size={14} />
+                              Ascunde — biserică inactivă
+                            </button>
+                          </>
                         ) : null}
                       </>
                     )}
