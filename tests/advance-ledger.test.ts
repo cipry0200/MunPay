@@ -1125,7 +1125,7 @@ describe('Editable advance sources, batch allocation & persistent UI settings', 
             }
           }
         }) as unknown as Electron.BrowserWindow,
-      appVersion: '0.5.2-test',
+      appVersion: '0.6.0-test',
       ledger: reopened,
       vault: {
         initAfterAppReady: () => {},
