@@ -19,8 +19,14 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { getInvoiceAdvanceCoveredBani } from '../../shared/advance';
+import {
+  getInvoiceAdvanceCoveredBani,
+  getInvoiceNetToPayBani,
+  isInvoiceFullyCoveredByAdvance
+} from '../../shared/advance';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, resolve, sep } from 'node:path';
+import { normalizeMatchText } from './transaction-matcher';
 import { formatAnonymousStageLog, measureStageMetric, startMonotonicTimer } from './stage-telemetry';
 import {
   isAllowedConferenceIban,
@@ -46,6 +52,7 @@ import type {
   PaymentTransfer,
   PreparedPaymentPreview,
   ProofVerificationMethod,
+  UploadAdvancePortalProofResult,
   WhatsAppMessageKind,
   WhatsAppMode
 } from '../../shared/types';
@@ -625,6 +632,41 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         );
       }
 
+      // 6b. Calm overpayment guardrail: warn (non-blocking) if matching active advance exists
+      let matchingActiveAdvance: PreparedPaymentPreview['matchingActiveAdvance'] = null;
+      if (advanceCoveredBani === 0n && !inv.isPaid) {
+        const locSources =
+          this.deps.ledger.listAdvanceSources?.({
+            portalAccountId: inv.portalAccountId,
+            consumptionId: inv.consumptionId
+          }) ?? [];
+        const invProvNorm = normalizeMatchText(inv.providerName);
+        const candidates = locSources.filter((s) => {
+          if (s.status !== 'active') return false;
+          if (stringToBani(s.remainingBani) <= 0n) return false;
+          const sProvNorm = normalizeMatchText(s.providerName);
+          return sProvNorm === '' || (invProvNorm !== '' && sProvNorm === invProvNorm);
+        });
+        candidates.sort((a, b) => {
+          const aExact = normalizeMatchText(a.providerName) === invProvNorm && invProvNorm !== '' ? 0 : 1;
+          const bExact = normalizeMatchText(b.providerName) === invProvNorm && invProvNorm !== '' ? 0 : 1;
+          if (aExact !== bExact) return aExact - bExact;
+          return a.createdAt.localeCompare(b.createdAt);
+        });
+        const bestMatch = candidates[0];
+        if (bestMatch) {
+          matchingActiveAdvance = {
+            sourceId: bestMatch.id,
+            remainingBani: bestMatch.remainingBani,
+            providerName: bestMatch.providerName,
+            locationName: bestMatch.locationName
+          };
+          warnings.push(
+            `Există un avans activ de ${formatRon(bestMatch.remainingBani)} (${bestMatch.providerName || bestMatch.locationName}) pentru această locație. Verifică dacă factura trebuie acoperită din avans înainte de plata prin BCR George.`
+          );
+        }
+      }
+
       // 7. Currency check: block non-RON hard, warn on blank currency
       if (inv.currencyId !== '' && inv.currencyId.toUpperCase() !== 'RON') {
         hardBlocks.push(
@@ -770,7 +812,8 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         isPersonalLocation: isPersonal,
         minorNotes,
         warnings,
-        hardBlocks
+        hardBlocks,
+        matchingActiveAdvance
       });
     }
 
@@ -2486,7 +2529,11 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
       );
 
       if (inv && typeof this.deps.manualAttachAdapter?.inspectPdfOrImage === 'function') {
-        const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(inv, input.pdfFilePath);
+        const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(
+          inv,
+          input.pdfFilePath,
+          { expectedAmountBani: transfer.amountBani }
+        );
         if (inspection.contradictions.length > 0) {
           throw new Error(
             `Dovada selectată nu poate fi acceptată: ${inspection.contradictions[0]}`
@@ -2575,7 +2622,11 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         `${transfer.portalAccountId}:${transfer.consumptionId}:${transfer.invoiceId}`
       );
       if (inv && typeof this.deps.manualAttachAdapter?.inspectPdfOrImage === 'function') {
-        const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(inv, input.filePath);
+        const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(
+          inv,
+          input.filePath,
+          { expectedAmountBani: transfer.amountBani }
+        );
         if (inspection.contradictions.length > 0) {
           throw new Error(`Dovada selectată nu poate fi acceptată: ${inspection.contradictions[0]}`);
         }
@@ -2667,7 +2718,15 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         );
       }
 
-      const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(inv, input.filePath);
+      const invNetToPay = getInvoiceNetToPayBani(inv);
+      const effectiveAmountBani =
+        getInvoiceAdvanceCoveredBani(inv) > 0n && invNetToPay > 0n
+          ? baniToString(invNetToPay)
+          : inv.remainingBani;
+
+      const inspection = await this.deps.manualAttachAdapter.inspectPdfOrImage(inv, input.filePath, {
+        expectedAmountBani: effectiveAmountBani
+      });
       if (inspection.requiresVisualConfirmation && !input.visualConfirmed) {
         throw new Error('Confirmați vizual dovada înainte de continuare.');
       }
@@ -2697,7 +2756,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         locationName: inv.locationName,
         providerName: inv.providerName,
         issueDate: inv.issueDate,
-        amountBani: inv.remainingBani,
+        amountBani: effectiveAmountBani,
         sourceIban: settings.defaultSourceIban || '',
         destinationIban: inv.destinationIban,
         beneficiaryName: MUNTENIA_CONFERENCE_BENEFICIARY,
@@ -2795,7 +2854,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         ? buildLocationMessageText(settings, loc, {
             furnizor: inv.providerName,
             nrFactura: inv.invoiceNumber,
-            suma: formatRon(inv.remainingBani),
+            suma: formatRon(effectiveAmountBani),
             dataPlata: this.resolveTransferPaymentDate(transfer),
             referinta: ref.reference
           })
@@ -2814,6 +2873,169 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
           : 'wa_me_manual') as DeliveryMode,
         waMeUrl,
         whatsappMessageText: waMessage
+      };
+    } finally {
+      this.releaseMutex();
+    }
+  }
+
+  /**
+   * Optional 1-click portal upload for an invoice covered 100% by an active advance.
+   * Uses the Conference accounting table / advance proof document (PDF or image <= 4 MB),
+   * bypasses BCR George and bank-OP PdfVerifier checks, and NEVER creates a fake
+   * `payment_transfers` row.
+   */
+  async uploadAdvanceProofToPortal(input: {
+    invoiceRecordId: string;
+    filePath?: string;
+    reconciliationId?: string;
+  }): Promise<UploadAdvancePortalProofResult> {
+    this.acquireMutex();
+    try {
+      const inv = this.deps.ledger.getInvoiceByRecordId(input.invoiceRecordId);
+      if (!inv) {
+        throw new Error('Factura selectată nu a fost găsită.');
+      }
+      if (inv.isHidden) {
+        throw new Error('Factura este ascunsă. Afișeaz-o înainte de încărcarea pe portal.');
+      }
+      if (inv.isPaid) {
+        throw new Error('Factura apare deja achitată pe portal.');
+      }
+      const activeTransfer = this.deps.ledger.getActiveTransferForInvoice(
+        inv.portalAccountId,
+        inv.consumptionId,
+        inv.invoiceId
+      );
+      if (activeTransfer) {
+        throw new Error(
+          `Există deja un transfer bancar activ (${activeTransfer.status}) pe această factură.`
+        );
+      }
+      if (!isInvoiceFullyCoveredByAdvance(inv)) {
+        throw new Error(
+          'Încărcarea dovezii de avans este disponibilă doar pentru facturile acoperite 100% din avans.'
+        );
+      }
+
+      const portalAccount = this.deps.ledger.getPortalAccount(inv.portalAccountId);
+      const password = this.deps.vault.getPortalPassword(inv.portalAccountId);
+      if (!portalAccount || !password) {
+        throw new Error('Parola portalului lipsește. Configurați-o în Setări.');
+      }
+
+      let sourcePath: string | null = input.filePath?.trim() || null;
+      let resolvedRelPath: string | null = null;
+      if (!sourcePath && input.reconciliationId) {
+        const recon = this.deps.ledger.getAdvanceReconciliation?.(input.reconciliationId) ?? null;
+        if (!recon || !recon.documentRelPath) {
+          throw new Error('Documentul atașat reperului contabil nu a fost găsit.');
+        }
+        resolvedRelPath = recon.documentRelPath;
+        sourcePath =
+          this.deps.archiveFs.resolvePortableRelativePath?.(recon.documentRelPath) ?? null;
+      }
+
+      if (!sourcePath || !existsSync(sourcePath)) {
+        throw new Error(
+          'Selectează un fișier PDF sau o imagine cu dovada avansului (tabelul contabilității).'
+        );
+      }
+
+      const ext = extname(sourcePath).toLowerCase();
+      if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') {
+        throw new Error(
+          'Fișierele Excel/CSV (.xlsx, .xls, .csv) pot fi respinse de portalul e-utilitati. Salvează tabelul ca PDF și selectează-l aici.'
+        );
+      }
+      const allowedPortalExts = new Set(['.pdf', '.jpg', '.jpeg', '.png']);
+      if (!allowedPortalExts.has(ext)) {
+        throw new Error(
+          'Format de fișier nesuportat pentru portal. Folosește PDF, JPG sau PNG (maxim 4 MB).'
+        );
+      }
+
+      const stats = statSync(sourcePath);
+      if (stats.size <= 0 || stats.size > 4_194_304) {
+        throw new Error('Fișierul dovezii este gol sau depășește limita de 4 MB a portalului.');
+      }
+
+      let proofFilePath = sourcePath;
+      const archiveRoot = this.deps.archiveFs.getArchiveRoot?.() ?? '';
+      const normalizedRoot = archiveRoot
+        ? resolve(archiveRoot).endsWith(sep)
+          ? resolve(archiveRoot)
+          : resolve(archiveRoot) + sep
+        : '';
+      const isInsideArchive = Boolean(normalizedRoot && resolve(sourcePath).startsWith(normalizedRoot));
+      if (!isInsideArchive && typeof this.deps.archiveFs.archiveAdvanceDocument === 'function') {
+        const archived = this.deps.archiveFs.archiveAdvanceDocument({
+          sourceFilePath: sourcePath,
+          effectiveDate: inv.issueDate,
+          locationName: inv.locationName,
+          providerName: inv.providerName
+        });
+        proofFilePath = archived.archivedPath;
+        resolvedRelPath = archived.portableRelPath;
+      } else if (!resolvedRelPath && typeof this.deps.archiveFs.toPortableRelativePath === 'function') {
+        resolvedRelPath = this.deps.archiveFs.toPortableRelativePath(sourcePath);
+      }
+
+      this.audit(
+        'advance-portal-upload',
+        'info',
+        `Încărcare dovadă avans pe portal pentru factura ${inv.invoiceNumber}.`,
+        inv.id
+      );
+
+      const uploadRes = await this.deps.portalAdapter.uploadPaymentProof({
+        portalAccount,
+        password,
+        consumptionId: inv.consumptionId,
+        invoiceId: inv.invoiceId,
+        invoiceNumber: inv.invoiceNumber,
+        issueDate: inv.issueDate,
+        proofFilePath,
+        siblingConsumptionIds: inv.sharedSiblingLocations
+      });
+
+      if (!uploadRes.verified) {
+        throw new Error(
+          'Portalul nu a confirmat încărcarea dovezii de avans. Verifică factura direct pe muntenia.e-utilitati.ro.'
+        );
+      }
+
+      this.deps.ledger.markAdvanceAllocationsPortalUploaded?.({
+        targetInvoiceRecordId: inv.id,
+        portalBlobId: uploadRes.portalBlobId,
+        verifiedAt: uploadRes.verifiedAt,
+        portalProofRelPath: resolvedRelPath
+      });
+      this.deps.ledger.markInvoicePaidFromPortalProof?.({
+        portalAccountId: inv.portalAccountId,
+        consumptionId: inv.consumptionId,
+        invoiceId: inv.invoiceId,
+        documentsBlobId: uploadRes.portalBlobId,
+        verifiedAt: uploadRes.verifiedAt
+      });
+      for (const siblingConsumptionId of uploadRes.siblingUpdatedIds ?? []) {
+        if (siblingConsumptionId === inv.consumptionId) continue;
+        this.deps.ledger.markInvoicePaidFromPortalProof?.({
+          portalAccountId: inv.portalAccountId,
+          consumptionId: siblingConsumptionId,
+          invoiceId: inv.invoiceId,
+          documentsBlobId: uploadRes.portalBlobId,
+          verifiedAt: uploadRes.verifiedAt,
+          onlyIfUnpaid: true
+        });
+      }
+
+      return {
+        invoiceRecordId: inv.id,
+        portalBlobId: uploadRes.portalBlobId,
+        verifiedAt: uploadRes.verifiedAt,
+        portalProofRelPath: resolvedRelPath,
+        siblingUpdatedIds: uploadRes.siblingUpdatedIds ?? []
       };
     } finally {
       this.releaseMutex();

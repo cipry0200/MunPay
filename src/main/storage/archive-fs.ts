@@ -19,9 +19,13 @@ import {
   rmSync,
   statSync
 } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { IArchiveFs } from '../interfaces';
-import { isValidSha256Hex, normalizePortableRelPath } from './backup-format';
+import {
+  ALLOWED_BACKUP_DOC_EXTENSIONS,
+  isValidSha256Hex,
+  normalizePortableRelPath
+} from './backup-format';
 
 const ARCHIVE_MONTH_NAMES_RO: Record<string, string> = {
   '01': '01 Ianuarie',
@@ -317,6 +321,100 @@ export class ArchiveFs implements IArchiveFs {
     renameSync(tmpPath, targetPath);
 
     return { archivedPath: targetPath, sha256, sizeBytes };
+  }
+
+  /**
+   * Resolves a validated portable POSIX relative path strictly inside `archiveRoot`.
+   * Returns `null` if invalid or escaping `archiveRoot`.
+   */
+  resolvePortableRelativePath(portableRelPath: string): string | null {
+    const normalizedRel = normalizePortableRelPath(portableRelPath);
+    if (!normalizedRel) return null;
+    const rootResolved = resolve(this.archiveRoot);
+    const candidate = resolve(join(rootResolved, ...normalizedRel.split('/')));
+    const rel = relative(rootResolved, candidate);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return null;
+    }
+    return candidate;
+  }
+
+  /**
+   * Archives a Conference accounting reconciliation table or advance document
+   * inside `Dovezi/Avansuri/<Year>/<Location>/` with atomic `.tmp` -> rename.
+   */
+  archiveAdvanceDocument(input: {
+    sourceFilePath: string;
+    effectiveDate: string;
+    locationName: string;
+    providerName?: string;
+  }): {
+    archivedPath: string;
+    portableRelPath: string;
+    fileName: string;
+    sha256: string;
+    sizeBytes: number;
+  } {
+    if (!existsSync(input.sourceFilePath)) {
+      throw new Error('Fișierul atașat nu mai există la locația indicată.');
+    }
+    const ext = extname(input.sourceFilePath).toLowerCase();
+    if (!ALLOWED_BACKUP_DOC_EXTENSIONS.has(ext)) {
+      throw new Error(
+        'Format de fișier nesuportat pentru tabelul contabilității. Acceptăm PDF, Excel (.xlsx, .xls), CSV sau imagini (JPG, PNG).'
+      );
+    }
+    const stats = statSync(input.sourceFilePath);
+    if (stats.size <= 0) {
+      throw new Error('Fișierul selectat este gol.');
+    }
+    if (stats.size > 16 * 1024 * 1024) {
+      throw new Error('Fișierul atașat depășește limita maximă de 16 MB.');
+    }
+
+    const year = /^\d{4}/.test(input.effectiveDate)
+      ? input.effectiveDate.slice(0, 4)
+      : String(new Date().getFullYear());
+    const datePrefix = /^\d{4}-\d{2}-\d{2}$/.test(input.effectiveDate)
+      ? input.effectiveDate
+      : new Date().toISOString().slice(0, 10);
+    const churchFolder = sanitizeFsSegment(input.locationName, 'Biserica');
+    const targetDir = join(this.archiveRoot, 'Avansuri', year, churchFolder);
+    mkdirSync(targetDir, { recursive: true });
+
+    const origBase = basename(input.sourceFilePath, ext);
+    const safeBase = sanitizeFsSegment(
+      origBase || (input.providerName ? `Tabel_${input.providerName}` : 'Tabel_contabilitate'),
+      'Tabel_contabilitate'
+    ).replace(/\s+/g, '_');
+
+    const { sha256, sizeBytes } = this.computeFileSha256(input.sourceFilePath);
+    let fileName = `${datePrefix}_${safeBase}${ext}`;
+    let targetPath = join(targetDir, fileName);
+
+    if (existsSync(targetPath)) {
+      const existing = this.computeFileSha256(targetPath);
+      if (existing.sha256.toLowerCase() !== sha256.toLowerCase()) {
+        fileName = `${datePrefix}_${safeBase}_${sha256.slice(0, 8)}${ext}`;
+        targetPath = join(targetDir, fileName);
+      } else {
+        const portableRelPath = this.toPortableRelativePath(targetPath);
+        if (!portableRelPath) {
+          throw new Error('Calea documentului arhivat nu a putut fi validată.');
+        }
+        return { archivedPath: targetPath, portableRelPath, fileName, sha256, sizeBytes };
+      }
+    }
+
+    const tmpPath = `${targetPath}.tmp`;
+    copyFileSync(input.sourceFilePath, tmpPath);
+    renameSync(tmpPath, targetPath);
+
+    const portableRelPath = this.toPortableRelativePath(targetPath);
+    if (!portableRelPath) {
+      throw new Error('Calea documentului arhivat nu a putut fi validată.');
+    }
+    return { archivedPath: targetPath, portableRelPath, fileName, sha256, sizeBytes };
   }
 
   /**

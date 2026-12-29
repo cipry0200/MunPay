@@ -34,7 +34,10 @@ export const ALLOWED_BACKUP_DOC_EXTENSIONS: ReadonlySet<string> = new Set([
   '.png',
   '.bmp',
   '.tiff',
-  '.tif'
+  '.tif',
+  '.xlsx',
+  '.xls',
+  '.csv'
 ]);
 
 const WINDOWS_RESERVED_BASENAMES = new Set([
@@ -88,7 +91,9 @@ const SAFE_SETTINGS_KEYS = new Set<keyof AppSettings>([
   'remoteManifestUrl',
   'localProofRetentionDays',
   'activePortalAccountId',
-  'sourceIbanByAccountId'
+  'sourceIbanByAccountId',
+  'invoicesGroupBy',
+  'locationOrderByAccount'
 ]);
 
 export interface EncryptedBackupEnvelopeV1 {
@@ -136,6 +141,11 @@ export function guessBackupDocMimeType(filePathOrExt: string): string {
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.bmp')) return 'image/bmp';
   if (lower.endsWith('.tiff') || lower.endsWith('.tif')) return 'image/tiff';
+  if (lower.endsWith('.xlsx')) {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (lower.endsWith('.xls')) return 'application/vnd.ms-excel';
+  if (lower.endsWith('.csv')) return 'text/csv';
   return 'application/octet-stream';
 }
 
@@ -306,6 +316,22 @@ export function sanitizeBackupPayload(payload: BackupPayload): BackupPayload {
         : undefined,
       advanceAllocations: Array.isArray(payload.advanceAllocations)
         ? payload.advanceAllocations.map((a) => scrubSecretsDeep({ ...a }))
+        : undefined,
+      advanceReconciliations: Array.isArray(payload.advanceReconciliations)
+        ? payload.advanceReconciliations.map((r) => {
+            const cleaned = scrubSecretsDeep({ ...r });
+            return {
+              ...cleaned,
+              documentRelPath:
+                cleaned.documentRelPath && typeof cleaned.documentRelPath === 'string'
+                  ? normalizePortableRelPath(cleaned.documentRelPath)
+                  : null,
+              documentFileName: sanitizeFileNameOnly(cleaned.documentFileName ?? '')
+            };
+          })
+        : undefined,
+      advanceDocuments: Array.isArray(payload.advanceDocuments)
+        ? payload.advanceDocuments.map((d) => ({ ...d }))
         : undefined
     };
     return cleanV2;
@@ -485,6 +511,15 @@ export function decodeBackupEnvelope(raw: string, passphrase: string): BackupPay
     }
     if (payload.advanceAllocations !== undefined && !Array.isArray(payload.advanceAllocations)) {
       throw new Error('Secțiunea advanceAllocations din backup-ul V2 este invalidă.');
+    }
+    if (
+      payload.advanceReconciliations !== undefined &&
+      !Array.isArray(payload.advanceReconciliations)
+    ) {
+      throw new Error('Secțiunea advanceReconciliations din backup-ul V2 este invalidă.');
+    }
+    if (payload.advanceDocuments !== undefined && !Array.isArray(payload.advanceDocuments)) {
+      throw new Error('Secțiunea advanceDocuments din backup-ul V2 este invalidă.');
     }
   }
 

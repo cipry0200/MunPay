@@ -13,6 +13,8 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
+import { getInvoiceAdvanceCoveredBani, getInvoiceNetToPayBani } from '../../../shared/advance';
+import { baniToString } from '../../../shared/money';
 import type { InvoiceRecord, ManualPdfInspection, PortalAccount } from '../../../shared/types';
 import type {
   IArchiveFs,
@@ -109,7 +111,11 @@ export class ManualAttachAdapter implements IManualAttachAdapter {
     this.imageResizer = options.imageResizer;
   }
 
-  async inspectPdfOrImage(invoice: InvoiceRecord, filePath: string): Promise<ManualPdfInspection> {
+  async inspectPdfOrImage(
+    invoice: InvoiceRecord,
+    filePath: string,
+    options?: { expectedAmountBani?: string }
+  ): Promise<ManualPdfInspection> {
     if (!existsSync(filePath)) {
       throw new ManualProofValidationError(
         'FILE_NOT_FOUND',
@@ -175,9 +181,15 @@ export class ManualAttachAdapter implements IManualAttachAdapter {
     }
 
     // PDF verification via `IPdfVerifier` (`unpdf`)
+    const netToPay = getInvoiceNetToPayBani(invoice);
+    const hasPartialAdvance = getInvoiceAdvanceCoveredBani(invoice) > 0n && netToPay > 0n;
+    const expectedAmountBani =
+      options?.expectedAmountBani ??
+      (hasPartialAdvance ? baniToString(netToPay) : invoice.remainingBani);
+
     const inspection = await this.pdfVerifier.inspectManualProof(effectivePath, {
       destinationIban: invoice.destinationIban,
-      amountBani: invoice.remainingBani,
+      amountBani: expectedAmountBani,
       invoiceNumber: invoice.invoiceNumber,
       paymentReference: invoice.referintaConferinta
     });

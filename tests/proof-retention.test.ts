@@ -1601,6 +1601,7 @@ describe('9. FacturiScreen expand/collapse all & OnboardingSheet Step 2 SSR chec
     const html = renderToStaticMarkup(
       React.createElement(FacturiScreen, {
         snapshot,
+        invoicesGroupBy: 'months',
         syncing: false,
         syncProgress: null,
         busyTransferId: null,

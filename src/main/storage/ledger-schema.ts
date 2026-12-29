@@ -10,6 +10,10 @@ import { DEFAULT_TEMPLATES } from '../../shared/templates';
 import type {
   AdvanceAllocation,
   AdvanceAllocationStatus,
+  AdvanceCutoffMode,
+  AdvanceReconciliation,
+  AdvanceReconciliationKind,
+  AdvanceReconciliationStatus,
   AdvanceSource,
   AdvanceSourceKind,
   AdvanceSourceStatus,
@@ -33,7 +37,7 @@ import type {
 
 export { STATUS_PROTECTION_RANK };
 
-export const LATEST_SCHEMA_VERSION = 11;
+export const LATEST_SCHEMA_VERSION = 12;
 
 export const NON_LOCKING_SQL_LIST = NON_LOCKING_STATUSES.map((s) => `'${s}'`).join(', ');
 
@@ -63,7 +67,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lastRestoredBackupAt: null,
   localProofRetentionDays: 30,
   activePortalAccountId: null,
-  sourceIbanByAccountId: {}
+  sourceIbanByAccountId: {},
+  invoicesGroupBy: 'churches',
+  locationOrderByAccount: {}
 };
 
 export type SqlRow = Record<string, unknown>;
@@ -404,12 +410,42 @@ export const SCHEMA_V11_ADVANCE_DDL = `
     ON advance_allocations (target_invoice_record_id, status);
 `;
 
+export const SCHEMA_V12_ADVANCE_RECON_DDL = `
+  CREATE TABLE IF NOT EXISTS advance_reconciliations (
+    id TEXT PRIMARY KEY,
+    advance_source_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('checkpoint', 'adjustment')),
+    cutoff_mode TEXT CHECK(cutoff_mode IS NULL OR cutoff_mode IN ('cutoff_date', 'as_of_now')),
+    effective_date TEXT NOT NULL,
+    confirmed_balance_bani INTEGER CHECK(confirmed_balance_bani IS NULL OR confirmed_balance_bani >= 0),
+    delta_bani INTEGER NOT NULL,
+    linked_invoice_record_id TEXT,
+    document_rel_path TEXT,
+    document_file_name TEXT NOT NULL DEFAULT '',
+    document_sha256 TEXT,
+    document_size_bytes INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'reversed')),
+    created_at TEXT NOT NULL,
+    reversed_at TEXT,
+    FOREIGN KEY (advance_source_id) REFERENCES advance_sources(id) ON DELETE RESTRICT
+  );
+
+  CREATE INDEX IF NOT EXISTS ix_advance_reconciliations_source_active
+    ON advance_reconciliations (advance_source_id, status, effective_date DESC, created_at DESC, id DESC);
+
+  CREATE UNIQUE INDEX IF NOT EXISTS ux_advance_recon_linked_invoice_active
+    ON advance_reconciliations (advance_source_id, linked_invoice_record_id)
+    WHERE linked_invoice_record_id IS NOT NULL AND status = 'active';
+`;
+
 export function applyLedgerMigrations(db: DatabaseSync, fromVersion: number): void {
   if (fromVersion < 1) {
     db.exec(SCHEMA_V1_DDL);
     db.exec(SCHEMA_V4_TABLES_DDL);
     db.exec(SCHEMA_V5_TABLES_DDL);
     db.exec(SCHEMA_V11_ADVANCE_DDL);
+    db.exec(SCHEMA_V12_ADVANCE_RECON_DDL);
     db.exec('PRAGMA user_version = 1;');
   }
 
@@ -489,6 +525,21 @@ export function applyLedgerMigrations(db: DatabaseSync, fromVersion: number): vo
     db.exec(SCHEMA_V11_ADVANCE_DDL);
     db.exec('PRAGMA user_version = 11;');
   }
+
+  if (fromVersion < 12) {
+    db.exec(SCHEMA_V12_ADVANCE_RECON_DDL);
+    const allocCols = db.prepare('PRAGMA table_info(advance_allocations)').all() as SqlRow[];
+    if (!allocCols.some((c) => asString(c.name) === 'portal_blob_id')) {
+      db.exec('ALTER TABLE advance_allocations ADD COLUMN portal_blob_id TEXT;');
+    }
+    if (!allocCols.some((c) => asString(c.name) === 'portal_verified_at')) {
+      db.exec('ALTER TABLE advance_allocations ADD COLUMN portal_verified_at TEXT;');
+    }
+    if (!allocCols.some((c) => asString(c.name) === 'portal_proof_rel_path')) {
+      db.exec('ALTER TABLE advance_allocations ADD COLUMN portal_proof_rel_path TEXT;');
+    }
+    db.exec('PRAGMA user_version = 12;');
+  }
 }
 
 export function mapPortalAccountRow(row: SqlRow): PortalAccount {
@@ -533,15 +584,20 @@ export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
   const advanceCoveredStr = asString(row.advance_covered_bani, '0');
   const advanceCovered = BigInt(advanceCoveredStr || '0');
   const remaining = BigInt(remainingStr || '0');
+  const advancePortalBlobId = asNullableString(row.advance_portal_blob_id);
+  const advancePortalVerifiedAt = asNullableString(row.advance_portal_verified_at);
+  const allPreAnchor = asBool(row.advance_all_pre_anchor);
   const advanceFields: Partial<InvoiceRecord> = {};
   if (advanceCovered > 0n) {
     const netToPay = isPaid ? 0n : remaining > advanceCovered ? remaining - advanceCovered : 0n;
     advanceFields.advanceCoveredBani = advanceCovered.toString(10);
     advanceFields.netToPayBani = netToPay.toString(10);
+    if (advancePortalBlobId) advanceFields.advancePortalBlobId = advancePortalBlobId;
+    if (advancePortalVerifiedAt) advanceFields.advancePortalVerifiedAt = advancePortalVerifiedAt;
     if (!isPaid && remaining < advanceCovered) {
       advanceFields.advanceOverAllocated = true;
     }
-    if (isPaid && !activeTransferId) {
+    if (isPaid && !activeTransferId && !advancePortalVerifiedAt && !allPreAnchor) {
       advanceFields.advancePortalPaidConflict = true;
     }
   }
@@ -623,6 +679,30 @@ export function mapAdvanceAllocationRow(row: SqlRow): AdvanceAllocation {
     allocatedBani: asString(row.allocated_bani, '0'),
     status: asString(row.status, 'active') as AdvanceAllocationStatus,
     note: asString(row.note),
+    createdAt: asString(row.created_at),
+    reversedAt: asNullableString(row.reversed_at),
+    portalBlobId: asNullableString(row.portal_blob_id),
+    portalVerifiedAt: asNullableString(row.portal_verified_at),
+    portalProofRelPath: asNullableString(row.portal_proof_rel_path)
+  };
+}
+
+export function mapAdvanceReconciliationRow(row: SqlRow): AdvanceReconciliation {
+  return {
+    id: asString(row.id),
+    advanceSourceId: asString(row.advance_source_id),
+    kind: asString(row.kind) as AdvanceReconciliationKind,
+    cutoffMode: asNullableString(row.cutoff_mode) as AdvanceCutoffMode | null,
+    effectiveDate: asString(row.effective_date),
+    confirmedBalanceBani: asNullableString(row.confirmed_balance_bani),
+    deltaBani: asString(row.delta_bani, '0'),
+    linkedInvoiceRecordId: asNullableString(row.linked_invoice_record_id),
+    documentRelPath: asNullableString(row.document_rel_path),
+    documentFileName: asString(row.document_file_name),
+    documentSha256: asNullableString(row.document_sha256),
+    documentSizeBytes: asNullableNumber(row.document_size_bytes),
+    note: asString(row.note),
+    status: asString(row.status, 'active') as AdvanceReconciliationStatus,
     createdAt: asString(row.created_at),
     reversedAt: asNullableString(row.reversed_at)
   };

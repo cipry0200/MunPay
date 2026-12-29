@@ -1165,6 +1165,7 @@ describe('v0.4.2 — Large-list progressive rendering & search fold preservation
       const Host: React.FC = () => {
         const el = FacturiScreen({
           snapshot: makeSnapshot(fiveInvoices),
+          invoicesGroupBy: 'months',
           transfers: [],
           syncing: false,
           syncProgress: null,

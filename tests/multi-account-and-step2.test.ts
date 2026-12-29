@@ -36,6 +36,7 @@ import { registerIpcHandlers } from '../src/main/ipc/handlers';
 import { IPC_CHANNELS } from '../src/shared/ipc-contracts';
 import { MUNTENIA_CONFERENCE_IBAN } from '../src/shared/iban';
 import type {
+  AdvanceSource,
   AppSettings,
   ChurchLocation,
   DashboardSnapshot,
@@ -949,5 +950,229 @@ describe('IPC portalSaveAccount hardening & SetariScreen / FacturiScreen unsynce
     expect(facturiHtml).toContain('Cont salvat, dar neconectat încă');
     expect(facturiHtml).toContain('Conectează și sincronizează acum');
     expect(facturiHtml).not.toContain('Nu ai facturi neachitate de plată');
+  });
+});
+
+describe('FacturiScreen default Pe biserici, advance strip, reordering & action menus', () => {
+  const baseFacturiProps = {
+    syncing: false,
+    syncProgress: null,
+    busyTransferId: null,
+    isDemoMode: false,
+    onSync: async () => {},
+    onStartPaySelected: () => {},
+    onOpenManualAttach: () => {},
+    onOpenPortalAlreadyPaidCashierOnly: () => {},
+    onLoadInvoiceLines: async () => [],
+    onAutoReconcile: () => {},
+    onResumePartial: () => {},
+    onManualResolve: async () => {},
+    onPickProofFile: async () => null,
+    onGoToSettings: () => {},
+    onEnterDemoMode: () => {}
+  };
+
+  function makeLocation(consumptionId: string, name: string): ChurchLocation {
+    return {
+      portalAccountId: SYNTH_CHURCH_ACCOUNT.id,
+      consumptionId,
+      name,
+      iban: MUNTENIA_CONFERENCE_IBAN,
+      payEnabled: true,
+      payOpEnabled: false,
+      rule: 'BANK_TRANSFER',
+      cashierName: `Casier ${name}`,
+      cashierPhoneE164: '+40740111222',
+      formality: 'tu',
+      sendReimbursementTemplate: false,
+      dashboardBalanceBani: '0',
+      computedBalanceBani: '0',
+      balanceReconciled: true,
+      lastSyncAt: '2026-12-28T10:00:00.000Z',
+      updatedAt: '2026-12-28T10:00:00.000Z'
+    };
+  }
+
+  function makeAdvanceSource(overrides: Partial<AdvanceSource>): AdvanceSource {
+    return {
+      id: 'adv_1',
+      portalAccountId: SYNTH_CHURCH_ACCOUNT.id,
+      consumptionId: '101',
+      locationName: 'Biserica Alfa',
+      providerName: 'ENGIE',
+      sourceKind: 'manual_credit',
+      sourceInvoiceRecordId: null,
+      sourceInvoiceNumber: '',
+      sourceTransferId: null,
+      initialAmountBani: '50000',
+      consumedBani: '10000',
+      remainingBani: '40000',
+      note: '',
+      status: 'active',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+      ...overrides
+    };
+  }
+
+  it('defaults to Pe biserici (listed before Pe luni) and renders permanent top advance strip even with 0 unpaid invoices', () => {
+    const paidOnlyInvoice = makeSynthInvoice(SYNTH_CHURCH_ACCOUNT.id, '101', 'inv_paid', {
+      locationName: 'Biserica Alfa',
+      isPaid: true,
+      paidFlag: true,
+      paidAmountBani: '10000',
+      remainingBani: '0',
+      classification: 'PAID'
+    });
+
+    const snapshot: DashboardSnapshot = {
+      portalAccounts: [SYNTH_CHURCH_ACCOUNT],
+      locations: [makeLocation('101', 'Biserica Alfa')],
+      invoices: [paidOnlyInvoice],
+      advanceSources: [
+        makeAdvanceSource({
+          id: 'adv_active',
+          locationName: 'Biserica Alfa',
+          providerName: 'ENGIE',
+          remainingBani: '97636'
+        }),
+        makeAdvanceSource({
+          id: 'adv_zero',
+          locationName: 'Biserica Zero',
+          remainingBani: '0'
+        }),
+        makeAdvanceSource({
+          id: 'adv_archived',
+          locationName: 'Biserica Arhivată',
+          remainingBani: '15000',
+          status: 'archived'
+        })
+      ],
+      attentionItems: [],
+      totalPayableBani: '0',
+      totalDashboardBalanceBani: '0',
+      allBalancesReconciled: true,
+      truncatedLocationIds: [],
+      lastAnafSyncAt: '2026-12-28T09:00:00.000Z',
+      lastLocalSyncAt: '2026-12-28T10:00:00.000Z',
+      needsKeychainReauth: false,
+      hasCompletedOnboarding: true
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        ...baseFacturiProps,
+        snapshot,
+        onOpenAdvanceManageLocation: () => {}
+      })
+    );
+
+    // Permanent advance balance strip rendered even though "De plată" has 0 unpaid invoices
+    expect(html).toContain('facturi-advance-strip');
+    expect(html).toContain('facturi-advance-pill');
+    expect(html).toContain('Avans · Biserica Alfa (ENGIE)');
+    expect(html).toContain('976,36');
+    expect(html).toContain('Avans · Biserica Zero (ENGIE)');
+    expect(html).toContain('is-exhausted');
+    expect(html).toContain('epuizat');
+    expect(html).not.toContain('Biserica Arhivată');
+    expect(html).toContain('Nu ai facturi neachitate de plată');
+
+    // Pe biserici is active by default and appears BEFORE Pe luni in the segmented control
+    const htmlWithPayable = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        ...baseFacturiProps,
+        snapshot: {
+          ...snapshot,
+          invoices: [
+            makeSynthInvoice(SYNTH_CHURCH_ACCOUNT.id, '101', 'inv_1', {
+              locationName: 'Biserica Alfa'
+            })
+          ],
+          totalPayableBani: '10000'
+        }
+      })
+    );
+    const idxBiserici = htmlWithPayable.indexOf('Pe biserici');
+    const idxLuni = htmlWithPayable.indexOf('Pe luni');
+    expect(idxBiserici).toBeGreaterThan(-1);
+    expect(idxLuni).toBeGreaterThan(idxBiserici);
+    expect(htmlWithPayable).toMatch(/segmented-btn row active[^>]*>[\s\S]*?Pe biserici/);
+    // Single church => no drag handle, but still has church action menu button
+    expect(htmlWithPayable).not.toContain('church-drag-handle');
+    expect(htmlWithPayable).toContain('aria-label="Acțiuni biserică Biserica Alfa"');
+  });
+
+  it('respects saved locationOrder in Pe biserici view and renders drag handles when >= 2 churches', () => {
+    const locAlfa = makeLocation('101', 'Biserica Alfa');
+    const locBeta = makeLocation('102', 'Biserica Beta');
+    const locGama = makeLocation('103', 'Biserica Gama');
+    const snapshot: DashboardSnapshot = {
+      portalAccounts: [SYNTH_CHURCH_ACCOUNT],
+      locations: [locAlfa, locBeta, locGama],
+      invoices: [
+        makeSynthInvoice(SYNTH_CHURCH_ACCOUNT.id, '101', 'i1', { locationName: 'Biserica Alfa' }),
+        makeSynthInvoice(SYNTH_CHURCH_ACCOUNT.id, '102', 'i2', { locationName: 'Biserica Beta' }),
+        makeSynthInvoice(SYNTH_CHURCH_ACCOUNT.id, '103', 'i3', { locationName: 'Biserica Gama' })
+      ],
+      attentionItems: [],
+      totalPayableBani: '30000',
+      totalDashboardBalanceBani: '0',
+      allBalancesReconciled: true,
+      truncatedLocationIds: [],
+      lastAnafSyncAt: '2026-12-28T09:00:00.000Z',
+      lastLocalSyncAt: '2026-12-28T10:00:00.000Z',
+      needsKeychainReauth: false,
+      hasCompletedOnboarding: true
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        ...baseFacturiProps,
+        snapshot,
+        locationOrder: ['103'], // Gama first, then Alfa, Beta alphabetically
+        onReorderLocations: () => {}
+      })
+    );
+
+    const posGama = html.indexOf('aria-label="Acțiuni biserică Biserica Gama"');
+    const posAlfa = html.indexOf('aria-label="Acțiuni biserică Biserica Alfa"');
+    const posBeta = html.indexOf('aria-label="Acțiuni biserică Biserica Beta"');
+    expect(posGama).toBeGreaterThan(-1);
+    expect(posAlfa).toBeGreaterThan(posGama);
+    expect(posBeta).toBeGreaterThan(posAlfa);
+    expect(html.match(/church-drag-handle/g)?.length).toBe(3);
+  });
+
+  it('includes church menu actions, bulk selection ••• menu actions, and App.tsx wiring', () => {
+    const facturiSrc = readFileSync(
+      join(process.cwd(), 'src/renderer/src/screens/FacturiScreen.tsx'),
+      'utf8'
+    );
+    expect(facturiSrc).toContain('Exclude biserica (Alt fond / Conferință)');
+    expect(facturiSrc).toContain('Readu biserica în „De plată”');
+    expect(facturiSrc).toContain('Ascunde facturile afișate');
+    expect(facturiSrc).toContain('Gestionează avansuri');
+    expect(facturiSrc).toContain('Mută mai sus');
+    expect(facturiSrc).toContain('Mută mai jos');
+    expect(facturiSrc).toContain('Configurează casierul în Setări');
+    expect(facturiSrc).toContain('Mai multe acțiuni pentru selecție');
+    expect(facturiSrc).toContain('Acoperă din avans (');
+    expect(facturiSrc).toContain('Selectează facturi dintr-o singură biserică');
+    expect(facturiSrc).toContain('Plătite din alt fond (');
+    expect(facturiSrc).toContain('Ascunde — biserică inactivă (');
+
+    const appSrc = readFileSync(
+      join(process.cwd(), 'src/renderer/src/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('window.api.recordAdvanceCheckpoint');
+    expect(appSrc).toContain('window.api.uploadAdvancePortalProof');
+    expect(appSrc).toContain('window.api.allocateAdvanceBatch');
+    expect(appSrc).toContain("invoicesGroupBy={settings.invoicesGroupBy ?? 'churches'}");
+    expect(appSrc).toContain('onChangeInvoicesGroupBy={handleChangeInvoicesGroupBy}');
+    expect(appSrc).toContain('onReorderLocations={handleReorderLocations}');
+    expect(appSrc).toContain('onToggleLocationExternalFund={handleToggleLocationExternalFund}');
+    expect(appSrc).toContain("kind: 'allocate_batch'");
   });
 });

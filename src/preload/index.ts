@@ -37,11 +37,25 @@ const api: WindowApi = {
   // Invoice-level Advance Ledger
   listAdvances: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceList, input ?? {}),
   createAdvanceSource: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceCreateSource, input),
+  updateAdvanceSource: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceUpdateSource, input),
   archiveAdvanceSource: (advanceSourceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.advanceArchiveSource, { advanceSourceId }),
   allocateAdvance: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceAllocate, input),
+  allocateAdvanceBatch: (input) => ipcRenderer.invoke(IPC_CHANNELS.advanceAllocateBatch, input),
   reverseAdvanceAllocation: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.advanceReverseAllocation, input),
+  recordAdvanceCheckpoint: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceRecordCheckpoint, input),
+  recordAdvanceAdjustment: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceRecordAdjustment, input),
+  reverseAdvanceReconciliation: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceReverseReconciliation, input),
+  pickAdvanceDocumentFile: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.advancePickDocumentFile),
+  openAdvanceDocument: (reconciliationId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceOpenDocument, { reconciliationId }),
+  uploadAdvancePortalProof: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceUploadPortalProof, input),
 
   // Bank & Batch Payment
   discoverSourceAccounts: () => ipcRenderer.invoke(IPC_CHANNELS.bankDiscoverSourceAccounts),

@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Building2,
   Calendar,
   CheckCircle2,
@@ -14,12 +16,15 @@ import {
   EyeOff,
   FileText,
   FileUp,
+  GripVertical,
   KeyRound,
   Landmark,
   MessageSquare,
   MoreHorizontal,
   RefreshCw,
+  RotateCcw,
   Search,
+  Settings,
   Sparkles,
   Wallet,
   X
@@ -194,12 +199,19 @@ interface FacturiScreenProps {
   onOpenPortalAlreadyPaidCashierOnly: (invoice: InvoiceRecord) => void;
   onRequestCashierAmount?: (invoice: InvoiceRecord) => void;
   onOpenAdvanceAllocate?: (invoice: InvoiceRecord) => void;
+  onOpenAdvanceAllocateBatch?: (invoices: InvoiceRecord[]) => void;
   onOpenAdvanceCreateSource?: (invoice: InvoiceRecord) => void;
+  onOpenAdvanceUploadProof?: (invoice: InvoiceRecord) => void;
   onOpenAdvanceManageLocation?: (input: {
     portalAccountId: string;
     consumptionId: string;
     locationName: string;
   }) => void;
+  invoicesGroupBy?: 'churches' | 'months';
+  onChangeInvoicesGroupBy?: (mode: 'churches' | 'months') => void;
+  locationOrder?: string[];
+  onReorderLocations?: (orderedConsumptionIds: string[]) => void;
+  onToggleLocationExternalFund?: (location: ChurchLocation, exclude: boolean) => Promise<void> | void;
   onSetInvoiceHidden?: (invoiceRecordId: string, hidden: boolean, reason?: string) => Promise<void>;
   onSetInvoicesHiddenBulk?: (
     invoiceRecordIds: string[],
@@ -253,8 +265,15 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   onOpenPortalAlreadyPaidCashierOnly,
   onRequestCashierAmount,
   onOpenAdvanceAllocate,
+  onOpenAdvanceAllocateBatch,
   onOpenAdvanceCreateSource,
+  onOpenAdvanceUploadProof,
   onOpenAdvanceManageLocation,
+  invoicesGroupBy,
+  onChangeInvoicesGroupBy,
+  locationOrder,
+  onReorderLocations,
+  onToggleLocationExternalFund,
   onSetInvoiceHidden,
   onSetInvoicesHiddenBulk,
   onLoadInvoiceLines,
@@ -269,7 +288,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   onEnterDemoMode
 }) => {
   const [filter, setFilter] = useState<InvoiceFilter>('payable');
-  const [grouping, setGrouping] = useState<GroupingMode>('months');
+  const [grouping, setGrouping] = useState<GroupingMode>(invoicesGroupBy ?? 'churches');
   const [yearFilter, setYearFilter] = useState<string>('all');
   const [expandedPriorYears, setExpandedPriorYears] = useState<Set<string>>(() => new Set());
   const [collapsedLatestYear, setCollapsedLatestYear] = useState<boolean>(false);
@@ -279,6 +298,17 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [selectionPopoverOpen, setSelectionPopoverOpen] = useState(false);
+  const [selectionMoreOpen, setSelectionMoreOpen] = useState(false);
+  const selectionMoreWrapRef = useRef<HTMLDivElement | null>(null);
+  const [draggingChurchKey, setDraggingChurchKey] = useState<string | null>(null);
+  const [dropTargetChurchKey, setDropTargetChurchKey] = useState<string | null>(null);
+  const churchSectionRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const [openChurchMenu, setOpenChurchMenu] = useState<{
+    group: ChurchGroup;
+    churchIdx: number;
+    anchorRect: DOMRect;
+    hideableIds: string[];
+  } | null>(null);
   const [openMenu, setOpenMenu] = useState<{
     invoice: InvoiceRecord;
     anchorRect: DOMRect;
@@ -297,6 +327,19 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   const prevSelectionClearTokenRef = useRef<number | undefined>(selectionClearToken);
 
   useEffect(() => {
+    if (invoicesGroupBy) {
+      setGrouping(invoicesGroupBy);
+    }
+  }, [invoicesGroupBy]);
+
+  function handleChangeGrouping(next: GroupingMode) {
+    setOpenMenu(null);
+    setOpenChurchMenu(null);
+    setGrouping(next);
+    onChangeInvoicesGroupBy?.(next);
+  }
+
+  useEffect(() => {
     if (
       selectionClearToken !== undefined &&
       selectionClearToken !== prevSelectionClearTokenRef.current
@@ -304,6 +347,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       prevSelectionClearTokenRef.current = selectionClearToken;
       setSelectedIds(new Set());
       setSelectionPopoverOpen(false);
+      setSelectionMoreOpen(false);
     }
   }, [selectionClearToken]);
 
@@ -382,8 +426,11 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   }, [focusInvoiceRequest, onConsumeFocusInvoice, snapshot.invoices]);
 
   useEffect(() => {
-    if (!openMenu) return;
-    const closeMenu = () => setOpenMenu(null);
+    if (!openMenu && !openChurchMenu) return;
+    const closeMenu = () => {
+      setOpenMenu(null);
+      setOpenChurchMenu(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeMenu();
     };
@@ -395,7 +442,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       window.removeEventListener('resize', closeMenu);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [openMenu]);
+  }, [openMenu, openChurchMenu]);
 
   const locationMap = useMemo(() => {
     const map = new Map<string, ChurchLocation>();
@@ -412,6 +459,50 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     }
     return map;
   }, [snapshot.portalAccounts]);
+
+  const activeAdvanceSourcesStrip = useMemo(() => {
+    const sources = snapshot.advanceSources ?? [];
+    return sources
+      .filter(
+        (s) =>
+          s.status === 'active' &&
+          (snapshot.portalAccounts.length === 0 || accountById.has(s.portalAccountId))
+      )
+      .map((s) => {
+        const remaining = stringToBani(s.remainingBani);
+        const anchor = stringToBani(s.anchorBalanceBani ?? s.initialAmountBani);
+        const isExhausted = remaining === 0n;
+        let isLow = !isExhausted && anchor > 0n && remaining * 5n < anchor;
+        if (!isExhausted && !isLow) {
+          const sProv = s.providerName.trim().toLowerCase();
+          const matchingUnpaid = snapshot.invoices
+            .filter(
+              (inv) =>
+                !inv.isHidden &&
+                !inv.isPaid &&
+                !inv.activeTransferId &&
+                inv.portalAccountId === s.portalAccountId &&
+                inv.consumptionId === s.consumptionId &&
+                getInvoiceNetToPayBani(inv) > 0n &&
+                (!sProv || inv.providerName.trim().toLowerCase() === sProv)
+            )
+            .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
+          const oldest = matchingUnpaid[0];
+          if (oldest && remaining < getInvoiceNetToPayBani(oldest)) {
+            isLow = true;
+          }
+        }
+        return { source: s, isExhausted, isLow };
+      });
+  }, [snapshot.advanceSources, snapshot.portalAccounts.length, snapshot.invoices, accountById]);
+
+  const locationOrderIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    (locationOrder ?? []).forEach((cid, idx) => {
+      if (!map.has(cid)) map.set(cid, idx);
+    });
+    return map;
+  }, [locationOrder]);
 
   const normalizedSearch = useMemo(() => normalizeSearchText(search), [search]);
   const hasSearchQuery = normalizedSearch.length > 0;
@@ -567,7 +658,18 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     }
 
     return Array.from(groups.values())
-      .sort((a, b) => a.locationName.localeCompare(b.locationName, 'ro'))
+      .sort((a, b) => {
+        const aCid = a.location?.consumptionId ?? a.invoices[0]?.consumptionId ?? '';
+        const bCid = b.location?.consumptionId ?? b.invoices[0]?.consumptionId ?? '';
+        const aIdx = locationOrderIndex.has(aCid)
+          ? locationOrderIndex.get(aCid)!
+          : Number.MAX_SAFE_INTEGER;
+        const bIdx = locationOrderIndex.has(bCid)
+          ? locationOrderIndex.get(bCid)!
+          : Number.MAX_SAFE_INTEGER;
+        if (aIdx !== bIdx) return aIdx - bIdx;
+        return a.locationName.localeCompare(b.locationName, 'ro');
+      })
       .map((g) => ({
         ...g,
         monthBuckets: buildMonthBuckets(g.invoices),
@@ -577,7 +679,32 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
           0n
         )
       }));
-  }, [filteredInvoices, locationMap]);
+  }, [filteredInvoices, locationMap, locationOrderIndex]);
+
+  function reorderChurchesByIndex(fromIdx: number, toIdx: number) {
+    if (!onReorderLocations) return;
+    if (fromIdx === toIdx) return;
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= groupedByChurch.length || toIdx >= groupedByChurch.length) {
+      return;
+    }
+    const next = [...groupedByChurch];
+    const [moved] = next.splice(fromIdx, 1);
+    if (!moved) return;
+    next.splice(toIdx, 0, moved);
+    const orderedIds = next
+      .map((g) => g.location?.consumptionId ?? g.invoices[0]?.consumptionId ?? '')
+      .filter((cid) => cid.length > 0);
+    if (orderedIds.length > 0) {
+      onReorderLocations(orderedIds);
+    }
+  }
+
+  function reorderChurchesByKeys(fromKey: string, toKey: string) {
+    if (fromKey === toKey) return;
+    const fromIdx = groupedByChurch.findIndex((g) => g.key === fromKey);
+    const toIdx = groupedByChurch.findIndex((g) => g.key === toKey);
+    reorderChurchesByIndex(fromIdx, toIdx);
+  }
 
   const visiblePayableInvoices = useMemo(
     () => filteredInvoices.filter((i) => isEligiblePayableInvoice(i)),
@@ -613,11 +740,24 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     [selectedInvoices]
   );
 
+  const selectedSameLocation = useMemo(() => {
+    if (selectedInvoices.length === 0) return false;
+    const first = selectedInvoices[0]!;
+    return selectedInvoices.every(
+      (inv) =>
+        inv.portalAccountId === first.portalAccountId &&
+        inv.consumptionId === first.consumptionId
+    );
+  }, [selectedInvoices]);
+
+  const canAllocateSelectedBatch = Boolean(onOpenAdvanceAllocateBatch && selectedSameLocation);
+
   useEffect(() => {
-    if (selectedInvoices.length === 0 && selectionPopoverOpen) {
-      setSelectionPopoverOpen(false);
+    if (selectedInvoices.length === 0) {
+      if (selectionPopoverOpen) setSelectionPopoverOpen(false);
+      if (selectionMoreOpen) setSelectionMoreOpen(false);
     }
-  }, [selectedInvoices.length, selectionPopoverOpen]);
+  }, [selectedInvoices.length, selectionPopoverOpen, selectionMoreOpen]);
 
   useEffect(() => {
     if (!selectionPopoverOpen) return;
@@ -627,6 +767,27 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectionPopoverOpen]);
+
+  useEffect(() => {
+    if (!selectionMoreOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        selectionMoreWrapRef.current &&
+        !selectionMoreWrapRef.current.contains(e.target as Node)
+      ) {
+        setSelectionMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectionMoreOpen(false);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selectionMoreOpen]);
 
   const isFilteredByYear = effectiveYearFilter !== 'all';
   const hasActiveListFilter = hasSearchQuery || isFilteredByYear;
@@ -1095,7 +1256,12 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               inv.activeTransferStatus === 'COMPLETED' ? (
               <span className="pill pill-green">Achitată</span>
             ) : isFullAdvance ? (
-              <span className="pill pill-blue">Acoperită din avans</span>
+              <div className="col" style={{ gap: 0, alignItems: 'flex-start' }}>
+                <span className="pill pill-blue">Acoperită din avans</span>
+                {!inv.advancePortalVerifiedAt ? (
+                  <span className="advance-portal-subline">Neîncărcată pe portal</span>
+                ) : null}
+              </div>
             ) : inv.activeTransferStatus ? (
               (() => {
                 const pill = getActiveTransferPill(inv.activeTransferStatus);
@@ -1231,15 +1397,30 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                           : ' · Acoperită integral'}
                   </span>
                 </div>
-                {onOpenAdvanceAllocate && !isPaidRow ? (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => onOpenAdvanceAllocate(inv)}
-                  >
-                    Gestionează avans
-                  </button>
-                ) : null}
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  {isFullAdvance &&
+                  !isPaidRow &&
+                  !inv.activeTransferId &&
+                  onOpenAdvanceUploadProof ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => onOpenAdvanceUploadProof(inv)}
+                    >
+                      <FileUp size={13} />
+                      Încarcă dovada avansului pe portal
+                    </button>
+                  ) : null}
+                  {onOpenAdvanceAllocate && !isPaidRow ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenAdvanceAllocate(inv)}
+                    >
+                      Gestionează avans
+                    </button>
+                  ) : null}
+                </div>
               </div>
             ) : null}
 
@@ -1486,6 +1667,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       className="screen-scroll"
       onClick={() => {
         if (openMenu) setOpenMenu(null);
+        if (openChurchMenu) setOpenChurchMenu(null);
       }}
     >
       <div className="screen-container">
@@ -1613,6 +1795,53 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Permanent Top Advance Balance Strip */}
+        {activeAdvanceSourcesStrip.length > 0 ? (
+          <div
+            className="facturi-advance-strip"
+            role="region"
+            aria-label="Solduri avans disponibile"
+          >
+            {activeAdvanceSourcesStrip.map(({ source: s, isExhausted, isLow }) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`facturi-advance-pill ${
+                  isExhausted ? 'is-exhausted' : isLow ? 'is-low' : ''
+                }`}
+                title={
+                  isExhausted
+                    ? 'Avans epuizat — deschide fișa pentru a confirma un nou tabel sau a-l arhiva'
+                    : isLow
+                      ? 'Sold redus — deschide fișa avansului'
+                      : 'Deschide fișa avansului'
+                }
+                onClick={() =>
+                  onOpenAdvanceManageLocation?.({
+                    portalAccountId: s.portalAccountId,
+                    consumptionId: s.consumptionId,
+                    locationName: s.locationName
+                  })
+                }
+              >
+                <Wallet size={13} />
+                <span className="facturi-advance-pill-text">
+                  Avans · {s.locationName}
+                  {s.providerName ? ` (${s.providerName})` : ''}:{' '}
+                  {isExhausted ? (
+                    <strong>epuizat</strong>
+                  ) : (
+                    <>
+                      <strong className="num">{formatRon(s.remainingBani)}</strong>
+                      {isLow ? ' · aproape epuizat' : ''}
+                    </>
+                  )}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : null}
 
         {/* Calm 2-tier Toolbar: Status + Search, then Year Pills + Grouping Switch */}
         <div className="col" style={{ gap: 10 }}>
@@ -1760,21 +1989,21 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 <div className="segmented" role="group" aria-label="Grupare facturi">
                   <button
                     type="button"
-                    className={`segmented-btn row ${grouping === 'months' ? 'active' : ''}`}
-                    style={{ gap: 5 }}
-                    onClick={() => setGrouping('months')}
-                  >
-                    <Calendar size={13} strokeWidth={1.7} />
-                    Pe luni
-                  </button>
-                  <button
-                    type="button"
                     className={`segmented-btn row ${grouping === 'churches' ? 'active' : ''}`}
                     style={{ gap: 5 }}
-                    onClick={() => setGrouping('churches')}
+                    onClick={() => handleChangeGrouping('churches')}
                   >
                     <Building2 size={13} strokeWidth={1.7} />
                     Pe biserici
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn row ${grouping === 'months' ? 'active' : ''}`}
+                    style={{ gap: 5 }}
+                    onClick={() => handleChangeGrouping('months')}
+                  >
+                    <Calendar size={13} strokeWidth={1.7} />
+                    Pe luni
                   </button>
                 </div>
               </div>
@@ -2148,11 +2377,81 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                     s.consumptionId === group.location.consumptionId
                 )
                 .reduce((acc, s) => acc + stringToBani(s.remainingBani), 0n);
+              const canReorderChurches =
+                groupedByChurch.length > 1 && Boolean(onReorderLocations);
+              const isDragging = draggingChurchKey === group.key;
+              const isDropTarget =
+                dropTargetChurchKey === group.key &&
+                draggingChurchKey !== null &&
+                draggingChurchKey !== group.key;
 
               return (
-                <section key={group.key} className="card" style={{ overflow: 'visible' }}>
+                <section
+                  key={group.key}
+                  ref={(el) => {
+                    if (el) churchSectionRefs.current.set(group.key, el);
+                    else churchSectionRefs.current.delete(group.key);
+                  }}
+                  className={`card ${isDragging ? 'church-card-dragging' : ''} ${
+                    isDropTarget ? 'church-card-drop-target' : ''
+                  }`}
+                  style={{ overflow: 'visible' }}
+                  onDragOver={(e) => {
+                    if (!canReorderChurches || !draggingChurchKey) return;
+                    if (draggingChurchKey === group.key) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropTargetChurchKey !== group.key) {
+                      setDropTargetChurchKey(group.key);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDropTargetChurchKey((cur) => (cur === group.key ? null : cur));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canReorderChurches) return;
+                    e.preventDefault();
+                    const sourceKey =
+                      draggingChurchKey || e.dataTransfer.getData('text/plain');
+                    if (sourceKey && sourceKey !== group.key) {
+                      reorderChurchesByKeys(sourceKey, group.key);
+                    }
+                    setDraggingChurchKey(null);
+                    setDropTargetChurchKey(null);
+                  }}
+                >
                   <div className="card-header">
                     <div className="row" style={{ gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
+                      {canReorderChurches ? (
+                        <span
+                          className="church-drag-handle"
+                          draggable
+                          title="Trage pentru a reordona biserica"
+                          aria-label={`Reordonează biserica ${group.locationName}`}
+                          onDragStart={(e) => {
+                            setOpenChurchMenu(null);
+                            setDraggingChurchKey(group.key);
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', group.key);
+                            const cardEl = churchSectionRefs.current.get(group.key);
+                            if (cardEl && typeof e.dataTransfer.setDragImage === 'function') {
+                              try {
+                                e.dataTransfer.setDragImage(cardEl, 24, 24);
+                              } catch {
+                                // ignore unsupported environments
+                              }
+                            }
+                          }}
+                          onDragEnd={() => {
+                            setDraggingChurchKey(null);
+                            setDropTargetChurchKey(null);
+                          }}
+                        >
+                          <GripVertical size={15} />
+                        </span>
+                      ) : null}
                       {eligibleInGroup.length > 0 ? (
                         <input
                           type="checkbox"
@@ -2185,7 +2484,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                       </div>
                     </div>
 
-                    <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                    <div className="church-header-right">
                       {availableAdvanceBani > 0n && group.location ? (
                         <button
                           type="button"
@@ -2209,6 +2508,37 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                       <span className="num" style={{ fontWeight: 700, fontSize: 14.5 }}>
                         {formatRon(group.subtotalBani)}
                       </span>
+                      <button
+                        type="button"
+                        className={`icon-btn ${
+                          openChurchMenu?.group.key === group.key ? 'is-menu-open' : ''
+                        }`}
+                        aria-label={`Acțiuni biserică ${group.locationName}`}
+                        aria-haspopup="menu"
+                        aria-expanded={openChurchMenu?.group.key === group.key}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenMenu(null);
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const hideableIds = group.invoices
+                            .filter(
+                              (i) =>
+                                !i.isHidden &&
+                                !(
+                                  i.activeTransferStatus &&
+                                  HIDE_BLOCKING_STATUSES.has(i.activeTransferStatus)
+                                )
+                            )
+                            .map((i) => i.id);
+                          setOpenChurchMenu((cur) =>
+                            cur?.group.key === group.key
+                              ? null
+                              : { group, churchIdx, anchorRect: rect, hideableIds }
+                          );
+                        }}
+                      >
+                        <MoreHorizontal size={16} />
+                      </button>
                     </div>
                   </div>
 
@@ -2398,7 +2728,10 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                   className="btn btn-ghost btn-sm"
                   style={{ height: 26, padding: '0 8px', fontSize: 12 }}
                   aria-expanded={selectionPopoverOpen}
-                  onClick={() => setSelectionPopoverOpen((o) => !o)}
+                  onClick={() => {
+                    setSelectionMoreOpen(false);
+                    setSelectionPopoverOpen((o) => !o);
+                  }}
                 >
                   Vezi lista
                 </button>
@@ -2451,6 +2784,91 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 {exceedsPaymentLimit ? (
                   <span className="selection-limit-hint">Maxim {MAX_PAYMENT_BATCH_SIZE}</span>
                 ) : null}
+                <div className="selection-more-wrap" ref={selectionMoreWrapRef}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary selection-pill-btn selection-more-btn"
+                    aria-label="Mai multe acțiuni pentru selecție"
+                    title="Mai multe acțiuni pentru facturile selectate"
+                    aria-haspopup="menu"
+                    aria-expanded={selectionMoreOpen}
+                    onClick={() => {
+                      setSelectionPopoverOpen(false);
+                      setSelectionMoreOpen((o) => !o);
+                    }}
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
+                  {selectionMoreOpen ? (
+                    <div
+                      className="selection-more-popover menu-popover"
+                      role="menu"
+                      aria-label="Mai multe acțiuni pentru selecție"
+                    >
+                      <button
+                        type="button"
+                        className="menu-item menu-item-stacked"
+                        role="menuitem"
+                        disabled={!canAllocateSelectedBatch}
+                        onClick={() => {
+                          if (!canAllocateSelectedBatch || !onOpenAdvanceAllocateBatch) return;
+                          setSelectionMoreOpen(false);
+                          onOpenAdvanceAllocateBatch(selectedInvoices);
+                        }}
+                      >
+                        <span className="menu-item-row">
+                          <Wallet size={14} />
+                          <span>
+                            Acoperă din avans ({selectedInvoices.length}{' '}
+                            {selectedInvoices.length === 1 ? 'factură' : 'facturi'})…
+                          </span>
+                        </span>
+                        {!selectedSameLocation ? (
+                          <span className="menu-item-sub">
+                            Selectează facturi dintr-o singură biserică
+                          </span>
+                        ) : null}
+                      </button>
+                      {onSetInvoicesHiddenBulk ? (
+                        <>
+                          <div className="menu-divider" />
+                          <button
+                            type="button"
+                            className="menu-item"
+                            role="menuitem"
+                            disabled={exceedsHideLimit}
+                            onClick={() => {
+                              setSelectionMoreOpen(false);
+                              const ids = selectedInvoices.map((i) => i.id);
+                              void onSetInvoicesHiddenBulk(ids, true, 'Plătită din alt fond');
+                            }}
+                          >
+                            <Landmark size={14} />
+                            Plătite din alt fond ({selectedInvoices.length})
+                          </button>
+                          <button
+                            type="button"
+                            className="menu-item"
+                            role="menuitem"
+                            disabled={exceedsHideLimit}
+                            onClick={() => {
+                              setSelectionMoreOpen(false);
+                              const ids = selectedInvoices.map((i) => i.id);
+                              void onSetInvoicesHiddenBulk(
+                                ids,
+                                true,
+                                'Biserică inactivă / nu o plătesc'
+                              );
+                            }}
+                          >
+                            <EyeOff size={14} />
+                            Ascunde — biserică inactivă ({selectedInvoices.length})
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
                 <button
                   type="button"
                   className="selection-dismiss-btn"
@@ -2458,6 +2876,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                   aria-label="Renunță la selecție"
                   onClick={() => {
                     setSelectionPopoverOpen(false);
+                    setSelectionMoreOpen(false);
                     setSelectedIds(new Set());
                   }}
                 >
@@ -2616,6 +3035,22 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                           <FileText size={14} />
                           Vezi liniile facturii
                         </button>
+                        {isInvoiceFullyCoveredByAdvance(inv) &&
+                        !inv.isPaid &&
+                        !inv.activeTransferId &&
+                        onOpenAdvanceUploadProof ? (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onOpenAdvanceUploadProof(inv);
+                            }}
+                          >
+                            <FileUp size={14} />
+                            Încarcă dovada avansului pe portal
+                          </button>
+                        ) : null}
                         {canAllocateAdvance && onOpenAdvanceAllocate ? (
                           <button
                             type="button"
@@ -2676,6 +3111,159 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                         ) : null}
                       </>
                     )}
+                  </div>
+                </>
+              );
+            })(),
+            document.body
+          )
+        : null}
+
+      {openChurchMenu
+        ? createPortal(
+            (() => {
+              const { group, churchIdx, anchorRect, hideableIds } = openChurchMenu;
+              const loc = group.location;
+              const canReorder = groupedByChurch.length > 1 && Boolean(onReorderLocations);
+              const estimatedHeight = 260;
+              const spaceBelow = window.innerHeight - anchorRect.bottom - 12;
+              const openUpward = spaceBelow < estimatedHeight && anchorRect.top > estimatedHeight;
+              const right = Math.max(12, window.innerWidth - anchorRect.right);
+              const popoverStyle: React.CSSProperties = openUpward
+                ? { right, bottom: Math.max(12, window.innerHeight - anchorRect.top + 6) }
+                : { right, top: Math.max(12, Math.min(anchorRect.bottom + 6, window.innerHeight - 160)) };
+
+              return (
+                <>
+                  <div
+                    style={{ position: 'fixed', inset: 0, zIndex: 1999 }}
+                    onClick={() => setOpenChurchMenu(null)}
+                  />
+                  <div
+                    className="menu-popover"
+                    role="menu"
+                    aria-label={`Acțiuni biserică ${group.locationName}`}
+                    style={popoverStyle}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {loc && onToggleLocationExternalFund ? (
+                      loc.rule !== 'SKIP_EXTERNAL_FUND' ? (
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenChurchMenu(null);
+                            void onToggleLocationExternalFund(loc, true);
+                          }}
+                        >
+                          <Landmark size={14} />
+                          Exclude biserica (Alt fond / Conferință)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenChurchMenu(null);
+                            void onToggleLocationExternalFund(loc, false);
+                          }}
+                        >
+                          <RotateCcw size={14} />
+                          Readu biserica în „De plată”
+                        </button>
+                      )
+                    ) : null}
+
+                    {hideableIds.length > 0 && onSetInvoicesHiddenBulk ? (
+                      <button
+                        type="button"
+                        className="menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenChurchMenu(null);
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            for (const id of hideableIds) next.delete(id);
+                            return next;
+                          });
+                          void onSetInvoicesHiddenBulk(
+                            hideableIds,
+                            true,
+                            'Biserică inactivă / nu o plătesc'
+                          );
+                        }}
+                      >
+                        <EyeOff size={14} />
+                        Ascunde facturile afișate ({hideableIds.length})
+                      </button>
+                    ) : null}
+
+                    {loc && onOpenAdvanceManageLocation ? (
+                      <button
+                        type="button"
+                        className="menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenChurchMenu(null);
+                          onOpenAdvanceManageLocation({
+                            portalAccountId: loc.portalAccountId,
+                            consumptionId: loc.consumptionId,
+                            locationName: group.locationName
+                          });
+                        }}
+                      >
+                        <Wallet size={14} />
+                        Gestionează avansuri
+                      </button>
+                    ) : null}
+
+                    {canReorder ? (
+                      <>
+                        <div className="menu-divider" />
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          disabled={churchIdx === 0}
+                          onClick={() => {
+                            setOpenChurchMenu(null);
+                            reorderChurchesByIndex(churchIdx, churchIdx - 1);
+                          }}
+                        >
+                          <ArrowUp size={14} />
+                          Mută mai sus
+                        </button>
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          disabled={churchIdx === groupedByChurch.length - 1}
+                          onClick={() => {
+                            setOpenChurchMenu(null);
+                            reorderChurchesByIndex(churchIdx, churchIdx + 1);
+                          }}
+                        >
+                          <ArrowDown size={14} />
+                          Mută mai jos
+                        </button>
+                      </>
+                    ) : null}
+
+                    <div className="menu-divider" />
+                    <button
+                      type="button"
+                      className="menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setOpenChurchMenu(null);
+                        onGoToSettings();
+                      }}
+                    >
+                      <Settings size={14} />
+                      Configurează casierul în Setări
+                    </button>
                   </div>
                 </>
               );

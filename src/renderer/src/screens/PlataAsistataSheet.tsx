@@ -97,6 +97,7 @@ interface PlataAsistataSheetProps {
   ) => Promise<void>;
   onStopAfterCurrent: () => Promise<void>;
   onSwitchToManualAttach: (invoiceRecordId: string) => void;
+  onSwitchToAdvanceAllocate?: (invoiceRecordId: string) => void;
   // Resume & WhatsApp actions
   onExecuteResumePartial: (item: ReconciliationItem) => Promise<PaymentTransfer | void>;
   onRetryWhatsApp?: (transferId: string) => void;
@@ -135,7 +136,9 @@ export const PlataAsistataSheet: React.FC<PlataAsistataSheetProps> = ({
   onConfirmStartBatch,
   onStopAfterCurrent,
   onSwitchToManualAttach,
+  onSwitchToAdvanceAllocate,
   onExecuteResumePartial,
+  // Resume & WhatsApp actions
   onRetryWhatsApp,
   onFinishWithoutWhatsApp,
   waActionBusyId,
@@ -267,6 +270,7 @@ export const PlataAsistataSheet: React.FC<PlataAsistataSheetProps> = ({
                 )
               }
               onSwitchToManualAttach={onSwitchToManualAttach}
+              onSwitchToAdvanceAllocate={onSwitchToAdvanceAllocate}
               onCancel={onClose}
               starting={startingBatch}
             />

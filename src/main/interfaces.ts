@@ -8,9 +8,12 @@
 
 import type {
   AdvanceAllocation,
+  AdvanceCutoffMode,
+  AdvanceReconciliation,
   AdvanceSource,
   AdvanceSourceKind,
   AppSettings,
+  BackupAdvanceDocumentEntry,
   BackupDocumentEntry,
   BackupExportResult,
   BackupImportPreview,
@@ -181,6 +184,8 @@ export interface BackupPayloadV2 {
   hiddenInvoices?: HiddenInvoiceRecord[];
   advanceSources?: AdvanceSource[];
   advanceAllocations?: AdvanceAllocation[];
+  advanceReconciliations?: AdvanceReconciliation[];
+  advanceDocuments?: BackupAdvanceDocumentEntry[];
 }
 
 export type BackupPayload = BackupPayloadV1 | BackupPayloadV2;
@@ -306,7 +311,7 @@ export interface ILedgerStore {
     hiddenAt?: string;
   }): void;
 
-  // Invoice-level Advance Ledger (schema v11)
+  // Invoice-level Advance Ledger (schema v11 + v12 reconciliations)
   listAdvanceSources?(filter?: {
     portalAccountId?: string;
     consumptionId?: string;
@@ -320,6 +325,13 @@ export interface ILedgerStore {
     targetInvoiceRecordId?: string;
     includeReversed?: boolean;
   }): AdvanceAllocation[];
+  listAdvanceReconciliations?(filter?: {
+    advanceSourceId?: string;
+    portalAccountId?: string;
+    consumptionId?: string;
+    includeReversed?: boolean;
+  }): AdvanceReconciliation[];
+  getAdvanceReconciliation?(reconciliationId: string): AdvanceReconciliation | null;
   createAdvanceSource?(input: {
     portalAccountId: string;
     consumptionId: string;
@@ -331,6 +343,21 @@ export interface ILedgerStore {
     sourceTransferId?: string | null;
     initialAmountBani: string;
     note?: string;
+    initialCheckpoint?: {
+      cutoffMode: AdvanceCutoffMode;
+      effectiveDate: string;
+      confirmedBalanceBani: string;
+      documentRelPath?: string | null;
+      documentFileName?: string;
+      documentSha256?: string | null;
+      documentSizeBytes?: number | null;
+      note?: string;
+    };
+  }): AdvanceSource;
+  updateAdvanceSource?(input: {
+    advanceSourceId: string;
+    providerName?: string;
+    note?: string;
   }): AdvanceSource;
   archiveAdvanceSource?(advanceSourceId: string): AdvanceSource;
   allocateAdvanceToInvoice?(input: {
@@ -339,10 +366,51 @@ export interface ILedgerStore {
     allocatedBani: string;
     note?: string;
   }): { source: AdvanceSource; allocation: AdvanceAllocation };
+  allocateAdvanceBatch?(input: {
+    advanceSourceId: string;
+    items: Array<{ targetInvoiceRecordId: string; allocatedBani?: string }>;
+    note?: string;
+  }): {
+    source: AdvanceSource;
+    allocations: AdvanceAllocation[];
+    skippedInvoiceIds: string[];
+  };
   reverseAdvanceAllocation?(
     allocationId: string,
     note?: string
   ): { source: AdvanceSource; allocation: AdvanceAllocation };
+  recordAdvanceCheckpoint?(input: {
+    advanceSourceId: string;
+    cutoffMode: AdvanceCutoffMode;
+    effectiveDate: string;
+    confirmedBalanceBani: string;
+    documentRelPath?: string | null;
+    documentFileName?: string;
+    documentSha256?: string | null;
+    documentSizeBytes?: number | null;
+    note?: string;
+  }): { source: AdvanceSource; reconciliation: AdvanceReconciliation };
+  recordAdvanceAdjustment?(input: {
+    advanceSourceId: string;
+    effectiveDate: string;
+    deltaBani: string;
+    linkedInvoiceRecordId?: string | null;
+    documentRelPath?: string | null;
+    documentFileName?: string;
+    documentSha256?: string | null;
+    documentSizeBytes?: number | null;
+    note?: string;
+  }): { source: AdvanceSource; reconciliation: AdvanceReconciliation };
+  reverseAdvanceReconciliation?(
+    reconciliationId: string,
+    note?: string
+  ): { source: AdvanceSource; reconciliation: AdvanceReconciliation };
+  markAdvanceAllocationsPortalUploaded?(input: {
+    targetInvoiceRecordId: string;
+    portalBlobId: string | null;
+    verifiedAt: string;
+    portalProofRelPath: string | null;
+  }): void;
 }
 
 export interface ISecretVault {
@@ -370,6 +438,19 @@ export interface IArchiveFs {
     invoiceNumber: string;
     bankOrderId?: string | null;
   }): { archivedPath: string; sha256: string; sizeBytes: number };
+  archiveAdvanceDocument?(input: {
+    sourceFilePath: string;
+    effectiveDate: string;
+    locationName: string;
+    providerName?: string;
+  }): {
+    archivedPath: string;
+    portableRelPath: string;
+    fileName: string;
+    sha256: string;
+    sizeBytes: number;
+  };
+  resolvePortableRelativePath?(portableRelPath: string): string | null;
   cleanupExpiredStaging(activeProtectedTransferIds: Set<string>, ttlHours?: number): number;
   getBackupsDir(): string;
   getArchiveRoot?(): string;
@@ -660,7 +741,11 @@ export interface IBcrGeorgeAdapter {
 }
 
 export interface IManualAttachAdapter {
-  inspectPdfOrImage(invoice: InvoiceRecord, filePath: string): Promise<ManualPdfInspection>;
+  inspectPdfOrImage(
+    invoice: InvoiceRecord,
+    filePath: string,
+    options?: { expectedAmountBani?: string }
+  ): Promise<ManualPdfInspection>;
   copyAndPrepareProof(invoice: InvoiceRecord, filePath: string): {
     archivedPath: string;
     sha256: string;

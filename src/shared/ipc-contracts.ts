@@ -10,6 +10,7 @@ import { TRANSFER_STATUSES } from './fsm';
 import type {
   AdvanceAllocation,
   AdvanceOverview,
+  AdvanceReconciliation,
   AdvanceSource,
   AppSettings,
   BackupExportResult,
@@ -44,6 +45,7 @@ import type {
   StatementImportProgressEvent,
   SyncProgressEvent,
   UpdateSettingsInput,
+  UploadAdvancePortalProofResult,
   WhatsAppSessionStatus
 } from './types';
 
@@ -109,6 +111,23 @@ export const PositiveBaniSchema = z
   .trim()
   .regex(/^[1-9]\d{0,14}$/, 'Suma în bani trebuie să fie pozitivă.');
 
+export const NonNegativeBaniSchema = z
+  .string()
+  .trim()
+  .regex(/^(0|[1-9]\d{0,14})$/, 'Suma în bani trebuie să fie 0 sau pozitivă.');
+
+export const SignedNonZeroBaniSchema = z
+  .string()
+  .trim()
+  .regex(/^-?[1-9]\d{0,14}$/, 'Ajustarea în bani trebuie să fie un număr întreg nenul.');
+
+export const AdvanceCutoffModeSchema = z.enum(['cutoff_date', 'as_of_now']);
+
+const IsoDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Data trebuie să fie în format YYYY-MM-DD.');
+
 export const ListAdvanceSchema = z
   .object({
     portalAccountId: z.string().min(1).max(64).optional(),
@@ -117,6 +136,14 @@ export const ListAdvanceSchema = z
     includeReversed: z.boolean().optional()
   })
   .optional();
+
+export const InitialAdvanceCheckpointSchema = z.object({
+  cutoffMode: AdvanceCutoffModeSchema,
+  effectiveDate: IsoDateSchema,
+  confirmedBalanceBani: NonNegativeBaniSchema,
+  sourceDocumentPath: z.string().trim().min(1).max(1024).optional(),
+  note: z.string().trim().max(240).optional()
+});
 
 export const CreateAdvanceSourceSchema = z.object({
   portalAccountId: z.string().min(1).max(64),
@@ -128,7 +155,51 @@ export const CreateAdvanceSourceSchema = z.object({
   sourceInvoiceNumber: z.string().trim().max(80).optional(),
   sourceTransferId: z.string().min(1).max(80).optional(),
   initialAmountBani: PositiveBaniSchema,
+  note: z.string().trim().max(240).optional(),
+  initialCheckpoint: InitialAdvanceCheckpointSchema.optional()
+});
+
+export const UpdateAdvanceSourceSchema = z
+  .object({
+    advanceSourceId: z.string().min(1).max(80),
+    providerName: z.string().trim().max(160).optional(),
+    note: z.string().trim().max(240).optional()
+  })
+  .refine((data) => data.providerName !== undefined || data.note !== undefined, {
+    message: 'Specificați furnizorul sau o notă de actualizat.'
+  });
+
+export const RecordAdvanceCheckpointSchema = z.object({
+  advanceSourceId: z.string().min(1).max(80),
+  cutoffMode: AdvanceCutoffModeSchema,
+  effectiveDate: IsoDateSchema,
+  confirmedBalanceBani: NonNegativeBaniSchema,
+  sourceDocumentPath: z.string().trim().min(1).max(1024).optional(),
   note: z.string().trim().max(240).optional()
+});
+
+export const RecordAdvanceAdjustmentSchema = z.object({
+  advanceSourceId: z.string().min(1).max(80),
+  effectiveDate: IsoDateSchema,
+  deltaBani: SignedNonZeroBaniSchema,
+  linkedInvoiceRecordId: z.string().min(1).max(160).optional(),
+  sourceDocumentPath: z.string().trim().min(1).max(1024).optional(),
+  note: z.string().trim().max(240).optional()
+});
+
+export const ReverseAdvanceReconciliationSchema = z.object({
+  reconciliationId: z.string().min(1).max(80),
+  note: z.string().trim().max(240).optional()
+});
+
+export const OpenAdvanceDocumentSchema = z.object({
+  reconciliationId: z.string().min(1).max(80)
+});
+
+export const UploadAdvancePortalProofSchema = z.object({
+  invoiceRecordId: z.string().min(1).max(160),
+  filePath: z.string().trim().min(1).max(1024).optional(),
+  reconciliationId: z.string().min(1).max(80).optional()
 });
 
 export const ArchiveAdvanceSourceSchema = z.object({
@@ -141,6 +212,32 @@ export const AllocateAdvanceSchema = z.object({
   allocatedBani: PositiveBaniSchema,
   note: z.string().trim().max(240).optional()
 });
+
+export const AllocateAdvanceBatchItemSchema = z.object({
+  targetInvoiceRecordId: z.string().min(1).max(160),
+  allocatedBani: PositiveBaniSchema.optional()
+});
+
+export const AllocateAdvanceBatchSchema = z
+  .object({
+    advanceSourceId: z.string().min(1).max(80),
+    items: z.array(AllocateAdvanceBatchItemSchema).min(1).max(100),
+    note: z.string().trim().max(240).optional()
+  })
+  .superRefine((data, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < data.items.length; i++) {
+      const id = data.items[i]!.targetInvoiceRecordId;
+      if (seen.has(id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['items', i, 'targetInvoiceRecordId'],
+          message: 'Lista de facturi selectate conține intrări duplicate.'
+        });
+      }
+      seen.add(id);
+    }
+  });
 
 export const ReverseAdvanceAllocationSchema = z.object({
   allocationId: z.string().min(1).max(80),
@@ -325,6 +422,16 @@ export const UpdateSettingsSchema = z.object({
         label: z.string().trim().max(80)
       })
     )
+    .optional(),
+  invoicesGroupBy: z.enum(['churches', 'months']).optional(),
+  locationOrderByAccount: z
+    .record(
+      z.string().trim().min(1).max(64),
+      z.array(z.string().trim().min(1).max(64)).max(200)
+    )
+    .refine((rec) => Object.keys(rec).length <= 100, {
+      message: 'Ordinea locațiilor conține prea multe conturi.'
+    })
     .optional()
 });
 
@@ -444,9 +551,17 @@ export const IPC_CHANNELS = {
   // Invoice-level Advance Ledger
   advanceList: 'advance:list',
   advanceCreateSource: 'advance:createSource',
+  advanceUpdateSource: 'advance:updateSource',
   advanceArchiveSource: 'advance:archiveSource',
   advanceAllocate: 'advance:allocate',
+  advanceAllocateBatch: 'advance:allocateBatch',
   advanceReverseAllocation: 'advance:reverseAllocation',
+  advanceRecordCheckpoint: 'advance:recordCheckpoint',
+  advanceRecordAdjustment: 'advance:recordAdjustment',
+  advanceReverseReconciliation: 'advance:reverseReconciliation',
+  advancePickDocumentFile: 'advance:pickDocumentFile',
+  advanceOpenDocument: 'advance:openDocument',
+  advanceUploadPortalProof: 'advance:uploadPortalProof',
 
   // Bank & Batch Payment
   bankDiscoverSourceAccounts: 'bank:discoverSourceAccounts',
@@ -537,10 +652,16 @@ export interface WindowApi {
   // Invoice-level Advance Ledger
   listAdvances(input?: z.infer<typeof ListAdvanceSchema>): Promise<AdvanceOverview>;
   createAdvanceSource(input: z.infer<typeof CreateAdvanceSourceSchema>): Promise<AdvanceSource>;
+  updateAdvanceSource(input: z.infer<typeof UpdateAdvanceSourceSchema>): Promise<AdvanceSource>;
   archiveAdvanceSource(advanceSourceId: string): Promise<AdvanceSource>;
   allocateAdvance(input: z.infer<typeof AllocateAdvanceSchema>): Promise<{
     source: AdvanceSource;
     allocation: AdvanceAllocation;
+  }>;
+  allocateAdvanceBatch(input: z.infer<typeof AllocateAdvanceBatchSchema>): Promise<{
+    source: AdvanceSource;
+    allocations: AdvanceAllocation[];
+    skippedInvoiceIds: string[];
   }>;
   reverseAdvanceAllocation(
     input: z.infer<typeof ReverseAdvanceAllocationSchema>
@@ -548,6 +669,29 @@ export interface WindowApi {
     source: AdvanceSource;
     allocation: AdvanceAllocation;
   }>;
+  recordAdvanceCheckpoint(
+    input: z.infer<typeof RecordAdvanceCheckpointSchema>
+  ): Promise<{
+    source: AdvanceSource;
+    reconciliation: AdvanceReconciliation;
+  }>;
+  recordAdvanceAdjustment(
+    input: z.infer<typeof RecordAdvanceAdjustmentSchema>
+  ): Promise<{
+    source: AdvanceSource;
+    reconciliation: AdvanceReconciliation;
+  }>;
+  reverseAdvanceReconciliation(
+    input: z.infer<typeof ReverseAdvanceReconciliationSchema>
+  ): Promise<{
+    source: AdvanceSource;
+    reconciliation: AdvanceReconciliation;
+  }>;
+  pickAdvanceDocumentFile(): Promise<string | null>;
+  openAdvanceDocument(reconciliationId: string): Promise<void>;
+  uploadAdvancePortalProof(
+    input: z.infer<typeof UploadAdvancePortalProofSchema>
+  ): Promise<UploadAdvancePortalProofResult>;
 
   // Bank & Batch Payment
   discoverSourceAccounts(): Promise<SourceAccountInfo[]>;

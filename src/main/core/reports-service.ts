@@ -250,6 +250,17 @@ export class ReportsService implements IReportsService {
     const visibleInvoices = this.ledger.listInvoices().filter((inv) => !inv.isHidden);
     const offsettingPairs = detectOffsettingPairs(visibleInvoices);
     const transfers = this.ledger.listTransfers();
+    const activeAdvanceRecons =
+      this.ledger.listAdvanceReconciliations?.({ includeReversed: false }) ?? [];
+    const linkedAdjustmentAbsByInvoiceId = new Map<string, bigint>();
+    for (const r of activeAdvanceRecons) {
+      if (r.kind !== 'adjustment' || !r.linkedInvoiceRecordId) continue;
+      const d = stringToBani(r.deltaBani);
+      if (d < 0n) {
+        const prev = linkedAdjustmentAbsByInvoiceId.get(r.linkedInvoiceRecordId) ?? 0n;
+        linkedAdjustmentAbsByInvoiceId.set(r.linkedInvoiceRecordId, prev + -d);
+      }
+    }
 
     const transfersByInvoiceKey = new Map<string, PaymentTransfer[]>();
     for (const t of transfers) {
@@ -352,13 +363,25 @@ export class ReportsService implements IReportsService {
           statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
         }
       } else if (inv.isPaid) {
+        const linkedAdjAbs = linkedAdjustmentAbsByInvoiceId.get(inv.id) ?? 0n;
         if (advanceCovered > 0n) {
           coveredByAdvanceBani = advanceCovered < suma ? advanceCovered : suma;
           paidToConferenceBani = suma > coveredByAdvanceBani ? suma - coveredByAdvanceBani : 0n;
           unpaidBani = 0n;
+          statusLabelRo = inv.advancePortalPaidConflict
+            ? isPersonal
+              ? 'Personal — achitat (verifică avans)'
+              : 'Achitat (verifică avans)'
+            : isPersonal
+              ? 'Personal — acoperită din avans'
+              : 'Acoperită din avans';
+        } else if (linkedAdjAbs > 0n) {
+          coveredByAdvanceBani = linkedAdjAbs < suma ? linkedAdjAbs : suma;
+          paidToConferenceBani = suma > coveredByAdvanceBani ? suma - coveredByAdvanceBani : 0n;
+          unpaidBani = 0n;
           statusLabelRo = isPersonal
-            ? 'Personal — achitat (verifică avans)'
-            : 'Achitat (verifică avans)';
+            ? 'Personal — acoperită din avans'
+            : 'Acoperită din avans';
         } else {
           paidToConferenceBani = suma;
           coveredByAdvanceBani = 0n;

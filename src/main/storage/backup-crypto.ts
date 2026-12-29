@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import { join, posix } from 'node:path';
 import type {
+  BackupAdvanceDocumentEntry,
   BackupDocumentEntry,
   BackupExportResult,
   BackupImportPreview,
@@ -222,6 +223,7 @@ export class BackupCrypto implements IBackupCrypto {
     const liveById = new Map(liveTransfers.map((t) => [t.id, t]));
 
     const documents: BackupDocumentEntry[] = [];
+    const advanceDocuments: BackupAdvanceDocumentEntry[] = [];
     const missingDocumentTransferIds: string[] = [];
     const corruptedDocumentTransferIds: string[] = [];
     const warnings: string[] = [];
@@ -288,6 +290,56 @@ export class BackupCrypto implements IBackupCrypto {
           verifiedAtExport: true
         });
       }
+
+      const advanceRecons =
+        basePayload.formatVersion === 2 && Array.isArray(basePayload.advanceReconciliations)
+          ? basePayload.advanceReconciliations
+          : [];
+      for (const recon of advanceRecons) {
+        if (!recon.documentRelPath || !archiveFs) continue;
+        const normalizedRel = normalizePortableRelPath(recon.documentRelPath);
+        if (!normalizedRel) {
+          warnings.push(
+            `Calea documentului de avans (${recon.id}) este neportabilă și nu a fost inclusă.`
+          );
+          continue;
+        }
+        const resolvedPath =
+          archiveFs.resolvePortableRelativePath?.(normalizedRel) ?? null;
+        if (!resolvedPath || !existsSync(resolvedPath)) {
+          warnings.push(
+            `Documentul atașat la reperul de avans ${recon.effectiveDate} lipsește de pe disc.`
+          );
+          continue;
+        }
+        try {
+          const bytes = readFileSync(resolvedPath);
+          const liveSha256 = computeSha256Hex(bytes);
+          if (
+            recon.documentSha256 &&
+            liveSha256.toLowerCase() !== recon.documentSha256.toLowerCase()
+          ) {
+            warnings.push(
+              `Integritate compromisă (SHA-256 diferit) pentru documentul de avans ${recon.documentFileName}.`
+            );
+            continue;
+          }
+          advanceDocuments.push({
+            reconciliationId: recon.id,
+            portableRelPath: normalizedRel,
+            fileName: posix.basename(normalizedRel),
+            mimeType: guessBackupDocMimeType(normalizedRel),
+            sha256: liveSha256,
+            sizeBytes: bytes.byteLength,
+            contentB64: bytes.toString('base64'),
+            verifiedAtExport: true
+          });
+        } catch (err) {
+          warnings.push(
+            `Nu s-a putut citi documentul de avans ${recon.documentFileName}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
     }
 
     const payloadV2: BackupPayloadV2 = {
@@ -318,7 +370,10 @@ export class BackupCrypto implements IBackupCrypto {
       advanceSources:
         basePayload.formatVersion === 2 ? basePayload.advanceSources : undefined,
       advanceAllocations:
-        basePayload.formatVersion === 2 ? basePayload.advanceAllocations : undefined
+        basePayload.formatVersion === 2 ? basePayload.advanceAllocations : undefined,
+      advanceReconciliations:
+        basePayload.formatVersion === 2 ? basePayload.advanceReconciliations : undefined,
+      advanceDocuments: advanceDocuments.length > 0 ? advanceDocuments : undefined
     };
 
     this.encryptToFile(payloadV2, passphrase, targetPath);
@@ -436,8 +491,49 @@ export class BackupCrypto implements IBackupCrypto {
     const createdDestPaths: string[] = [];
 
     const canRestoreDocs =
-      docValidation.validDocs.length > 0 &&
+      (docValidation.validDocs.length > 0 ||
+        (payload.formatVersion === 2 &&
+          Array.isArray(payload.advanceDocuments) &&
+          payload.advanceDocuments.length > 0)) &&
       Boolean(archiveFs && typeof archiveFs.restoreDocumentFromStaging === 'function');
+
+    const validAdvanceDocs: Array<{
+      reconciliationId: string;
+      portableRelPath: string;
+      fileName: string;
+      sha256: string;
+      bytes: Buffer;
+    }> = [];
+    if (payload.formatVersion === 2 && Array.isArray(payload.advanceDocuments)) {
+      for (const rawDoc of payload.advanceDocuments) {
+        const normalizedRel = normalizePortableRelPath(rawDoc?.portableRelPath ?? '');
+        if (!rawDoc?.reconciliationId || !normalizedRel || !isValidSha256Hex(rawDoc.sha256)) {
+          warnings.push('Document de avans invalid sau cu cale nesigură a fost ignorat.');
+          continue;
+        }
+        try {
+          const bytes = Buffer.from(rawDoc.contentB64 ?? '', 'base64');
+          const actualSha = computeSha256Hex(bytes);
+          if (bytes.byteLength === 0 || actualSha !== rawDoc.sha256.toLowerCase()) {
+            warnings.push(
+              `Documentul de avans ${rawDoc.fileName || rawDoc.reconciliationId} nu a trecut verificarea SHA-256 și a fost ignorat.`
+            );
+            continue;
+          }
+          validAdvanceDocs.push({
+            reconciliationId: rawDoc.reconciliationId,
+            portableRelPath: normalizedRel,
+            fileName: posix.basename(normalizedRel),
+            sha256: actualSha,
+            bytes
+          });
+        } catch {
+          warnings.push(
+            `Documentul de avans ${rawDoc.fileName || rawDoc.reconciliationId} nu a putut fi decodat și a fost ignorat.`
+          );
+        }
+      }
+    }
 
     if (docValidation.validDocs.length > 0 && !canRestoreDocs) {
       warnings.push(
@@ -451,6 +547,10 @@ export class BackupCrypto implements IBackupCrypto {
     try {
       // 2) Stage ALL valid documents first & re-verify SHA-256 on disk (catches ENOSPC early)
       const stagedDocs: Array<{ doc: ValidatedEmbeddedDocument; stagedFilePath: string }> = [];
+      const stagedAdvanceDocs: Array<{
+        doc: (typeof validAdvanceDocs)[number];
+        stagedFilePath: string;
+      }> = [];
       if (canRestoreDocs) {
         mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
         for (const doc of docValidation.validDocs) {
@@ -470,6 +570,23 @@ export class BackupCrypto implements IBackupCrypto {
             );
           }
           stagedDocs.push({ doc, stagedFilePath });
+        }
+        for (const doc of validAdvanceDocs) {
+          const stagedFilePath = join(stagingDir, `${randomBytes(8).toString('hex')}-${doc.fileName}`);
+          try {
+            writeFileSync(stagedFilePath, doc.bytes, { mode: 0o600 });
+            const stagedSha = computeSha256Hex(readFileSync(stagedFilePath));
+            if (stagedSha !== doc.sha256) {
+              throw new Error(
+                `Integritate eșuată în staging pentru documentul de avans ${doc.fileName}.`
+              );
+            }
+          } catch (err) {
+            throw new Error(
+              `Nu s-au putut pregăti documentele de avans pentru restaurare: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+          stagedAdvanceDocs.push({ doc, stagedFilePath });
         }
       }
 
@@ -498,6 +615,19 @@ export class BackupCrypto implements IBackupCrypto {
               createdDestPaths.push(restored.archivedPath);
             }
             restoredPathByTransferId.set(doc.transferId, restored.archivedPath);
+          }
+          for (const { doc, stagedFilePath } of stagedAdvanceDocs) {
+            const restored = archiveFs.restoreDocumentFromStaging({
+              stagedFilePath,
+              portableRelPath: doc.portableRelPath,
+              expectedSha256: doc.sha256
+            });
+            if (restored.alreadyExisted) {
+              documentsAlreadyPresent++;
+            } else {
+              documentsRestored++;
+              createdDestPaths.push(restored.archivedPath);
+            }
           }
         }
 

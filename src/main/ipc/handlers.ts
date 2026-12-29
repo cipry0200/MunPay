@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { BrowserWindow, IpcMain } from 'electron';
 import {
+  AllocateAdvanceBatchSchema,
   AllocateAdvanceSchema,
   ArchiveAdvanceSourceSchema,
   BackupExportSchema,
@@ -31,16 +32,20 @@ import {
   ListTransfersFilterSchema,
   ManualResolveReconcileSchema,
   MarkCashierNotifiedSchema,
+  OpenAdvanceDocumentSchema,
   OpenExternalSchema,
   OpenPathSchema,
   PortalAlreadyPaidSendCashierSchema,
   PrepareBatchSchema,
   PreviewPortalHistoryImportSchema,
   ReconnectPortalAccountSchema,
+  RecordAdvanceAdjustmentSchema,
+  RecordAdvanceCheckpointSchema,
   RecoverMissingPdfSchema,
   ReportsExportPdfSchema,
   ReportsGenerateSchema,
   ReverseAdvanceAllocationSchema,
+  ReverseAdvanceReconciliationSchema,
   SaveGeorgeUserIdSchema,
   SavePortalAccountSchema,
   SendWhatsAppSchema,
@@ -49,8 +54,10 @@ import {
   StartBatchSchema,
   SyncInvoicesSchema,
   TransferIdSchema,
+  UpdateAdvanceSourceSchema,
   UpdateLocationConfigSchema,
-  UpdateSettingsSchema
+  UpdateSettingsSchema,
+  UploadAdvancePortalProofSchema
 } from '../../shared/ipc-contracts';
 import { getInvoiceNetToPayBani } from '../../shared/advance';
 import { baniToString, stringToBani } from '../../shared/money';
@@ -120,6 +127,7 @@ export interface IpcHandlerDeps {
   };
   osActions: {
     pickProofFile(): Promise<string | null>;
+    pickAdvanceDocumentFile?(): Promise<string | null>;
     pickMultipleProofFiles?(): Promise<string[]>;
     pickStatementCsvFile?(): Promise<string | null>;
     pickReportCsvSavePath?(defaultFileName: string): Promise<string | null>;
@@ -307,7 +315,8 @@ function buildDashboardSnapshot(deps: IpcHandlerDeps): DashboardSnapshot {
     postRestoreSyncReasonRo: settings.postRestoreSyncReasonRo ?? null,
     placeholderAccountsCount,
     advanceSources: deps.ledger.listAdvanceSources?.({ includeArchived: true }) ?? [],
-    advanceAllocations: deps.ledger.listAdvanceAllocations?.({ includeReversed: true }) ?? []
+    advanceAllocations: deps.ledger.listAdvanceAllocations?.({ includeReversed: true }) ?? [],
+    advanceReconciliations: deps.ledger.listAdvanceReconciliations?.({ includeReversed: true }) ?? []
   };
 }
 
@@ -1774,7 +1783,8 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     const filter = ListAdvanceSchema.parse(raw ?? undefined);
     return {
       sources: deps.ledger.listAdvanceSources?.(filter) ?? [],
-      allocations: deps.ledger.listAdvanceAllocations?.(filter) ?? []
+      allocations: deps.ledger.listAdvanceAllocations?.(filter) ?? [],
+      reconciliations: deps.ledger.listAdvanceReconciliations?.(filter) ?? []
     };
   });
 
@@ -1784,12 +1794,69 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     if (!deps.ledger.createAdvanceSource) {
       throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
     }
-    const created = deps.ledger.createAdvanceSource(input);
-    deps.getMainWindow()?.webContents.send(
-      IPC_CHANNELS.eventDashboardUpdated,
-      buildDashboardSnapshot(deps)
-    );
+    let initialCheckpointMeta:
+      | Parameters<NonNullable<ILedgerStore['createAdvanceSource']>>[0]['initialCheckpoint']
+      | undefined;
+    if (input.initialCheckpoint) {
+      const cp = input.initialCheckpoint;
+      let docMeta: {
+        documentRelPath?: string | null;
+        documentFileName?: string;
+        documentSha256?: string | null;
+        documentSizeBytes?: number | null;
+      } = {};
+      if (cp.sourceDocumentPath) {
+        if (!deps.archiveFs?.archiveAdvanceDocument) {
+          throw new Error('Arhivarea documentelor de avans nu este disponibilă.');
+        }
+        const loc = deps.ledger.getLocation(input.portalAccountId, input.consumptionId);
+        const archived = deps.archiveFs.archiveAdvanceDocument({
+          sourceFilePath: cp.sourceDocumentPath,
+          effectiveDate: cp.effectiveDate,
+          locationName: input.locationName || loc?.name || input.consumptionId,
+          providerName: input.providerName
+        });
+        docMeta = {
+          documentRelPath: archived.portableRelPath,
+          documentFileName: archived.fileName,
+          documentSha256: archived.sha256,
+          documentSizeBytes: archived.sizeBytes
+        };
+      }
+      initialCheckpointMeta = {
+        cutoffMode: cp.cutoffMode,
+        effectiveDate: cp.effectiveDate,
+        confirmedBalanceBani: cp.confirmedBalanceBani,
+        ...docMeta,
+        note: cp.note
+      };
+    }
+    const created = deps.ledger.createAdvanceSource({
+      portalAccountId: input.portalAccountId,
+      consumptionId: input.consumptionId,
+      locationName: input.locationName,
+      providerName: input.providerName,
+      sourceKind: input.sourceKind,
+      sourceInvoiceRecordId: input.sourceInvoiceRecordId,
+      sourceInvoiceNumber: input.sourceInvoiceNumber,
+      sourceTransferId: input.sourceTransferId,
+      initialAmountBani: input.initialAmountBani,
+      note: input.note,
+      initialCheckpoint: initialCheckpointMeta
+    });
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
     return created;
+  });
+
+  handle(IPC_CHANNELS.advanceUpdateSource, (raw) => {
+    assertIdle();
+    const input = UpdateAdvanceSourceSchema.parse(raw);
+    if (!deps.ledger.updateAdvanceSource) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const updated = deps.ledger.updateAdvanceSource(input);
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return updated;
   });
 
   handle(IPC_CHANNELS.advanceArchiveSource, (raw) => {
@@ -1799,10 +1866,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
     }
     const archived = deps.ledger.archiveAdvanceSource(advanceSourceId);
-    deps.getMainWindow()?.webContents.send(
-      IPC_CHANNELS.eventDashboardUpdated,
-      buildDashboardSnapshot(deps)
-    );
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
     return archived;
   });
 
@@ -1813,10 +1877,18 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
     }
     const result = deps.ledger.allocateAdvanceToInvoice(input);
-    deps.getMainWindow()?.webContents.send(
-      IPC_CHANNELS.eventDashboardUpdated,
-      buildDashboardSnapshot(deps)
-    );
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceAllocateBatch, (raw) => {
+    assertIdle();
+    const input = AllocateAdvanceBatchSchema.parse(raw);
+    if (!deps.ledger.allocateAdvanceBatch) {
+      throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
+    }
+    const result = deps.ledger.allocateAdvanceBatch(input);
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
     return result;
   });
 
@@ -1827,10 +1899,137 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
     }
     const result = deps.ledger.reverseAdvanceAllocation(allocationId, note);
-    deps.getMainWindow()?.webContents.send(
-      IPC_CHANNELS.eventDashboardUpdated,
-      buildDashboardSnapshot(deps)
-    );
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceRecordCheckpoint, (raw) => {
+    assertIdle();
+    const input = RecordAdvanceCheckpointSchema.parse(raw);
+    if (!deps.ledger.recordAdvanceCheckpoint || !deps.ledger.getAdvanceSource) {
+      throw new Error('Reconcilierea avansurilor nu este disponibilă în această versiune.');
+    }
+    let docMeta: {
+      documentRelPath?: string | null;
+      documentFileName?: string;
+      documentSha256?: string | null;
+      documentSizeBytes?: number | null;
+    } = {};
+    if (input.sourceDocumentPath) {
+      if (!deps.archiveFs?.archiveAdvanceDocument) {
+        throw new Error('Arhivarea documentelor de avans nu este disponibilă.');
+      }
+      const src = deps.ledger.getAdvanceSource(input.advanceSourceId);
+      if (!src) throw new Error('Sursa de avans nu a fost găsită.');
+      const archived = deps.archiveFs.archiveAdvanceDocument({
+        sourceFilePath: input.sourceDocumentPath,
+        effectiveDate: input.effectiveDate,
+        locationName: src.locationName,
+        providerName: src.providerName
+      });
+      docMeta = {
+        documentRelPath: archived.portableRelPath,
+        documentFileName: archived.fileName,
+        documentSha256: archived.sha256,
+        documentSizeBytes: archived.sizeBytes
+      };
+    }
+    const result = deps.ledger.recordAdvanceCheckpoint({
+      advanceSourceId: input.advanceSourceId,
+      cutoffMode: input.cutoffMode,
+      effectiveDate: input.effectiveDate,
+      confirmedBalanceBani: input.confirmedBalanceBani,
+      ...docMeta,
+      note: input.note
+    });
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceRecordAdjustment, (raw) => {
+    assertIdle();
+    const input = RecordAdvanceAdjustmentSchema.parse(raw);
+    if (!deps.ledger.recordAdvanceAdjustment || !deps.ledger.getAdvanceSource) {
+      throw new Error('Ajustările de avans nu sunt disponibile în această versiune.');
+    }
+    let docMeta: {
+      documentRelPath?: string | null;
+      documentFileName?: string;
+      documentSha256?: string | null;
+      documentSizeBytes?: number | null;
+    } = {};
+    if (input.sourceDocumentPath) {
+      if (!deps.archiveFs?.archiveAdvanceDocument) {
+        throw new Error('Arhivarea documentelor de avans nu este disponibilă.');
+      }
+      const src = deps.ledger.getAdvanceSource(input.advanceSourceId);
+      if (!src) throw new Error('Sursa de avans nu a fost găsită.');
+      const archived = deps.archiveFs.archiveAdvanceDocument({
+        sourceFilePath: input.sourceDocumentPath,
+        effectiveDate: input.effectiveDate,
+        locationName: src.locationName,
+        providerName: src.providerName
+      });
+      docMeta = {
+        documentRelPath: archived.portableRelPath,
+        documentFileName: archived.fileName,
+        documentSha256: archived.sha256,
+        documentSizeBytes: archived.sizeBytes
+      };
+    }
+    const result = deps.ledger.recordAdvanceAdjustment({
+      advanceSourceId: input.advanceSourceId,
+      effectiveDate: input.effectiveDate,
+      deltaBani: input.deltaBani,
+      linkedInvoiceRecordId: input.linkedInvoiceRecordId,
+      ...docMeta,
+      note: input.note
+    });
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceReverseReconciliation, (raw) => {
+    assertIdle();
+    const { reconciliationId, note } = ReverseAdvanceReconciliationSchema.parse(raw);
+    if (!deps.ledger.reverseAdvanceReconciliation) {
+      throw new Error('Anularea reperelor contabile nu este disponibilă în această versiune.');
+    }
+    const result = deps.ledger.reverseAdvanceReconciliation(reconciliationId, note);
+    sendDashboardUpdated(buildDashboardSnapshot(deps));
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advancePickDocumentFile, async () => {
+    if (deps.osActions.pickAdvanceDocumentFile) {
+      return deps.osActions.pickAdvanceDocumentFile();
+    }
+    return deps.osActions.pickProofFile();
+  });
+
+  handle(IPC_CHANNELS.advanceOpenDocument, async (raw) => {
+    const { reconciliationId } = OpenAdvanceDocumentSchema.parse(raw);
+    const recon = deps.ledger.getAdvanceReconciliation?.(reconciliationId) ?? null;
+    if (!recon || !recon.documentRelPath) {
+      throw new Error('Acest reper contabil nu are un document atașat.');
+    }
+    const resolvedPath = deps.archiveFs?.resolvePortableRelativePath?.(recon.documentRelPath) ?? null;
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      throw new Error('Documentul atașat nu mai există în arhiva locală.');
+    }
+    await deps.osActions.openPdf(resolvedPath);
+  });
+
+  handle(IPC_CHANNELS.advanceUploadPortalProof, async (raw) => {
+    assertIdle();
+    const input = UploadAdvancePortalProofSchema.parse(raw);
+    const inv = deps.ledger.getInvoiceByRecordId(input.invoiceRecordId);
+    const result = await deps.orchestrator.uploadAdvanceProofToPortal(input);
+    if (inv) {
+      pushSnapshotAndSilentSync(inv.portalAccountId);
+    } else {
+      sendDashboardUpdated(buildDashboardSnapshot(deps));
+    }
     return result;
   });
 

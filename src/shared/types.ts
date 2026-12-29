@@ -119,12 +119,36 @@ export interface InvoiceRecord {
   netToPayBani?: string;
   advanceOverAllocated?: boolean;
   advancePortalPaidConflict?: boolean;
+  advancePortalBlobId?: string | null;
+  advancePortalVerifiedAt?: string | null;
   updatedAt: string;
 }
 
 export type AdvanceSourceKind = 'invoice_paid' | 'manual_credit';
 export type AdvanceSourceStatus = 'active' | 'archived';
 export type AdvanceAllocationStatus = 'active' | 'reversed';
+export type AdvanceReconciliationKind = 'checkpoint' | 'adjustment';
+export type AdvanceCutoffMode = 'cutoff_date' | 'as_of_now';
+export type AdvanceReconciliationStatus = 'active' | 'reversed';
+
+export interface AdvanceReconciliation {
+  id: string;
+  advanceSourceId: string;
+  kind: AdvanceReconciliationKind;
+  cutoffMode: AdvanceCutoffMode | null;
+  effectiveDate: string; // YYYY-MM-DD
+  confirmedBalanceBani: string | null;
+  deltaBani: string; // signed integer bani string
+  linkedInvoiceRecordId: string | null;
+  documentRelPath: string | null;
+  documentFileName: string;
+  documentSha256: string | null;
+  documentSizeBytes: number | null;
+  note: string;
+  status: AdvanceReconciliationStatus;
+  createdAt: string;
+  reversedAt: string | null;
+}
 
 export interface AdvanceSource {
   id: string;
@@ -136,9 +160,17 @@ export interface AdvanceSource {
   sourceInvoiceRecordId: string | null;
   sourceInvoiceNumber: string;
   sourceTransferId: string | null;
+  sourceIssueDate?: string | null;
   initialAmountBani: string;
   consumedBani: string;
   remainingBani: string;
+  activeCheckpoint?: AdvanceReconciliation | null;
+  anchorBalanceBani?: string;
+  postAnchorConsumedBani?: string;
+  postAnchorAdjustmentsBani?: string;
+  includedInAnchorCount?: number;
+  includedInAnchorBani?: string;
+  postAnchorCount?: number;
   note: string;
   status: AdvanceSourceStatus;
   createdAt: string;
@@ -160,11 +192,24 @@ export interface AdvanceAllocation {
   note: string;
   createdAt: string;
   reversedAt: string | null;
+  includedInAnchor?: boolean;
+  portalBlobId?: string | null;
+  portalVerifiedAt?: string | null;
+  portalProofRelPath?: string | null;
 }
 
 export interface AdvanceOverview {
   sources: AdvanceSource[];
   allocations: AdvanceAllocation[];
+  reconciliations?: AdvanceReconciliation[];
+}
+
+export interface UploadAdvancePortalProofResult {
+  invoiceRecordId: string;
+  portalBlobId: string | null;
+  verifiedAt: string;
+  portalProofRelPath: string | null;
+  siblingUpdatedIds: string[];
 }
 
 export interface HiddenInvoiceRecord {
@@ -287,6 +332,7 @@ export interface DashboardSnapshot {
   placeholderAccountsCount?: number;
   advanceSources?: AdvanceSource[];
   advanceAllocations?: AdvanceAllocation[];
+  advanceReconciliations?: AdvanceReconciliation[];
 }
 
 export interface AppSettings {
@@ -316,6 +362,8 @@ export interface AppSettings {
   localProofRetentionDays: number; // default 30; 0 = keep permanently; allowed: 0 | 7 | 30 | 90
   activePortalAccountId?: string | null;
   sourceIbanByAccountId?: Record<string, { iban: string; label: string }>;
+  invoicesGroupBy?: 'churches' | 'months';
+  locationOrderByAccount?: Record<string, string[]>;
 }
 
 export interface UpdateSettingsInput {
@@ -342,6 +390,8 @@ export interface UpdateSettingsInput {
   localProofRetentionDays?: number;
   activePortalAccountId?: string | null;
   sourceIbanByAccountId?: Record<string, { iban: string; label: string }>;
+  invoicesGroupBy?: 'churches' | 'months';
+  locationOrderByAccount?: Record<string, string[]>;
 }
 
 export interface LocalProofStorageStats {
@@ -445,6 +495,12 @@ export interface PreparedPaymentPreview {
   whatsappBlockedReason: string | null;
   warnings: string[];
   hardBlocks: string[];
+  matchingActiveAdvance?: {
+    sourceId: string;
+    remainingBani: string;
+    providerName: string;
+    locationName: string;
+  } | null;
 }
 
 export interface ManualPdfInspection {
@@ -472,6 +528,17 @@ export type BackupSourcePlatform = 'macos' | 'windows' | 'linux' | 'unknown';
 export interface BackupDocumentEntry {
   transferId: string;
   portableRelPath: string; // POSIX relative path (no drive letters, no `..`, no absolute prefix)
+  fileName: string;
+  mimeType: string;
+  sha256: string;
+  sizeBytes: number;
+  contentB64: string;
+  verifiedAtExport: boolean;
+}
+
+export interface BackupAdvanceDocumentEntry {
+  reconciliationId: string;
+  portableRelPath: string;
   fileName: string;
   mimeType: string;
   sha256: string;

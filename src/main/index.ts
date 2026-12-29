@@ -442,7 +442,18 @@ if (gotLock) {
     }
 
     const assertConfinedLocalPath = (filePath: string): string => {
-      const allowedExts = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif']);
+      const allowedExts = new Set([
+        '.pdf',
+        '.jpg',
+        '.jpeg',
+        '.png',
+        '.bmp',
+        '.tiff',
+        '.tif',
+        '.xlsx',
+        '.xls',
+        '.csv'
+      ]);
       const resolvedTarget = existsSync(filePath) ? realpathSync(filePath) : resolve(filePath);
       const ext = extname(resolvedTarget).toLowerCase();
       if (!allowedExts.has(ext)) {
@@ -508,6 +519,19 @@ if (gotLock) {
             properties: ['openFile'],
             filters: [
               { name: 'Dovezi acceptate', extensions: ['pdf', 'jpeg', 'jpg', 'png', 'bmp', 'tiff'] }
+            ]
+          });
+          return res.canceled ? null : res.filePaths[0] ?? null;
+        },
+        pickAdvanceDocumentFile: async () => {
+          const res = await dialog.showOpenDialog({
+            title: 'Selectați tabelul contabilității sau dovada avansului',
+            properties: ['openFile'],
+            filters: [
+              {
+                name: 'Tabele și dovezi acceptate',
+                extensions: ['pdf', 'xlsx', 'xls', 'csv', 'jpeg', 'jpg', 'png']
+              }
             ]
           });
           return res.canceled ? null : res.filePaths[0] ?? null;

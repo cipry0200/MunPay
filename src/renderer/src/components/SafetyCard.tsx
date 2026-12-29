@@ -34,6 +34,7 @@ export interface SafetyCardProps {
     whatsappTemplateByInvoiceId?: Record<string, WhatsAppMessageKind>
   ) => void;
   onSwitchToManualAttach: (invoiceRecordId: string) => void;
+  onSwitchToAdvanceAllocate?: (invoiceRecordId: string) => void;
   onCancel: () => void;
   starting: boolean;
 }
@@ -68,6 +69,7 @@ export const SafetyCard: React.FC<SafetyCardProps> = ({
   whatsappMode = 'wa_me_manual',
   onConfirmStart,
   onSwitchToManualAttach,
+  onSwitchToAdvanceAllocate,
   onCancel,
   starting
 }) => {
@@ -464,6 +466,37 @@ export const SafetyCard: React.FC<SafetyCardProps> = ({
               {/* Bank details (expanded only) */}
               {isOpen ? (
                 <div className="card-padded col" style={{ gap: 12 }}>
+                  {item.matchingActiveAdvance &&
+                  !(item.advanceCoveredBani && stringToBani(item.advanceCoveredBani) > 0n) ? (
+                    <div className="advance-safety-warn-strip">
+                      <div className="row" style={{ gap: 8, minWidth: 0, flex: '1 1 220px' }}>
+                        <AlertTriangle
+                          size={15}
+                          color="var(--amber)"
+                          style={{ flexShrink: 0 }}
+                        />
+                        <span style={{ fontSize: 12.5 }}>
+                          Există un avans activ de{' '}
+                          <strong className="num">
+                            {formatRon(item.matchingActiveAdvance.remainingBani)}
+                          </strong>
+                          {item.matchingActiveAdvance.providerName
+                            ? ` (${item.matchingActiveAdvance.providerName})`
+                            : ''}{' '}
+                          pentru {item.locationName}.
+                        </span>
+                      </div>
+                      {onSwitchToAdvanceAllocate ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => onSwitchToAdvanceAllocate(item.invoiceRecordId)}
+                        >
+                          Scade din avans
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {item.advanceCoveredBani && stringToBani(item.advanceCoveredBani) > 0n ? (
                     <div className="advance-safety-strip">
                       <span className="pill pill-blue">Parțial din avans</span>

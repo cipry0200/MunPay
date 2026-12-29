@@ -1405,7 +1405,9 @@ export function createInitialDemoBundle(): DemoStateBundle {
     postRestoreSyncRequired: false,
     postRestoreSyncReasonRo: null,
     lastRestoredBackupAt: null,
-    localProofRetentionDays: 30
+    localProofRetentionDays: 30,
+    invoicesGroupBy: 'churches',
+    locationOrderByAccount: {}
   };
 
   const transfers: PaymentTransfer[] = [
@@ -1695,6 +1697,26 @@ export function createInitialDemoBundle(): DemoStateBundle {
       status: 'active',
       note: 'Scădere parțială demonstrativă',
       createdAt: nowIso,
+      reversedAt: null
+    }
+  ];
+  snapshot.advanceReconciliations = [
+    {
+      id: 'demo-avr-engie-cp1',
+      advanceSourceId: 'demo-adv-engie-235',
+      kind: 'checkpoint',
+      cutoffMode: 'cutoff_date',
+      effectiveDate: '2026-11-30',
+      confirmedBalanceBani: '50000',
+      deltaBani: '0',
+      linkedInvoiceRecordId: null,
+      documentRelPath: null,
+      documentFileName: '',
+      documentSha256: null,
+      documentSizeBytes: null,
+      note: 'Tabel demonstrativ contabilitate',
+      status: 'active',
+      createdAt: '2026-11-30T10:00:00.000Z',
       reversedAt: null
     }
   ];

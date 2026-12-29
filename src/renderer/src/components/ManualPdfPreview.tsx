@@ -8,6 +8,7 @@ import {
   ShieldAlert,
   Sparkles
 } from 'lucide-react';
+import { getInvoiceAdvanceCoveredBani, getInvoiceNetToPayBani } from '@shared/advance';
 import { formatRon } from '@shared/money';
 import type {
   ChurchLocation,
@@ -57,6 +58,10 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
 
   const isPersonal =
     location?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
+  const advanceCovered = getInvoiceAdvanceCoveredBani(invoice);
+  const netToPay = getInvoiceNetToPayBani(invoice);
+  const displayAmountBani =
+    advanceCovered > 0n && netToPay > 0n ? netToPay.toString(10) : invoice.remainingBani;
   const hasContradictions = (inspection?.contradictions.length ?? 0) > 0;
   const exceedsPortal4Mb =
     inspection !== null && !inspection.wasDownscaled && inspection.sizeBytes > 4_194_304;
@@ -85,8 +90,15 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
               <span className="num">{invoice.issueDate}</span>
             </div>
           </div>
-          <div className="num" style={{ fontSize: 20, fontWeight: 700 }}>
-            {formatRon(invoice.remainingBani)}
+          <div style={{ textAlign: 'right', flexShrink: 0 }}>
+            <div className="num" style={{ fontSize: 20, fontWeight: 700 }}>
+              {formatRon(displayAmountBani)}
+            </div>
+            {advanceCovered > 0n && netToPay > 0n ? (
+              <div className="num" style={{ fontSize: 11.5, color: 'var(--accent)', marginTop: 2 }}>
+                din {formatRon(invoice.remainingBani)} · {formatRon(advanceCovered)} avans
+              </div>
+            ) : null}
           </div>
         </div>
       </div>
