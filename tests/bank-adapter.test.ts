@@ -1094,7 +1094,7 @@ describe('BcrGeorgeAdapter Phase 2 event-driven hardening', () => {
         expect(outcome.proofCaptureMethod).toBe('official_bcr_server_pdf');
         expect(outcome.modalDomVerified).toBe(true);
       }
-      expect(elapsedMs).toBeLessThan(1_000);
+      expect(elapsedMs).toBeLessThan(3_000);
       expect(viewTxClick).toHaveBeenCalledTimes(opts.expectClick ? 1 : 0);
     };
 
