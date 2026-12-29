@@ -228,8 +228,8 @@ describe('SQLite v10 -> v11 migration & atomic LedgerStore advance ledger', () =
       db.prepare('PRAGMA table_info(advance_allocations)').all() as Array<{ name: string }>
     ).map((c) => c.name);
 
-    expect(LATEST_SCHEMA_VERSION).toBe(12);
-    expect(Number(ver.user_version)).toBe(12);
+    expect(LATEST_SCHEMA_VERSION).toBe(13);
+    expect(Number(ver.user_version)).toBe(13);
     expect(tables).toContain('advance_sources');
     expect(tables).toContain('advance_allocations');
     expect(tables).toContain('advance_reconciliations');
@@ -362,7 +362,13 @@ describe('SQLite v10 -> v11 migration & atomic LedgerStore advance ledger', () =
     ]);
     expect(ledger.getInvoiceByRecordId(invA.id)?.advancePortalPaidConflict).toBe(true);
 
-    // Auditable Undo succeeds when no active transfer exists
+    // Undo MUST be locked once target invoice is marked paid on portal (post-anchor)
+    expect(() => ledger.reverseAdvanceAllocation(rA.allocation.id, 'Test undo')).toThrow(
+      /achitată pe portal/
+    );
+
+    // Auditable local Undo succeeds when target invoice is unpaid and has no active transfer
+    ledger.replaceInvoicesForAccount('acc_1', [paidSrc, invA, invB, invOtherChurch]);
     const undone = ledger.reverseAdvanceAllocation(rA.allocation.id, 'Test undo');
     expect(undone.allocation.status).toBe('reversed');
     expect(undone.source.remainingBani).toBe('20000');
@@ -1100,6 +1106,7 @@ describe('Editable advance sources, batch allocation & persistent UI settings', 
     const advSrc = reopened.createAdvanceSource({
       portalAccountId: 'acc_1',
       consumptionId: '101',
+      providerName: inv1.providerName,
       sourceKind: 'manual_credit',
       initialAmountBani: '20000'
     });
@@ -1125,7 +1132,7 @@ describe('Editable advance sources, batch allocation & persistent UI settings', 
             }
           }
         }) as unknown as Electron.BrowserWindow,
-      appVersion: '0.6.0-test',
+      appVersion: '0.6.1-beta.1-test',
       ledger: reopened,
       vault: {
         initAfterAppReady: () => {},

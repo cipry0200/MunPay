@@ -121,12 +121,15 @@ export interface InvoiceRecord {
   advancePortalPaidConflict?: boolean;
   advancePortalBlobId?: string | null;
   advancePortalVerifiedAt?: string | null;
+  advancePortalUploadState?: AdvancePortalUploadState | null;
+  advanceDoubleCountingConflict?: boolean;
   updatedAt: string;
 }
 
 export type AdvanceSourceKind = 'invoice_paid' | 'manual_credit';
 export type AdvanceSourceStatus = 'active' | 'archived';
 export type AdvanceAllocationStatus = 'active' | 'reversed';
+export type AdvancePortalUploadState = 'pending_uncertain' | 'confirmed';
 export type AdvanceReconciliationKind = 'checkpoint' | 'adjustment';
 export type AdvanceCutoffMode = 'cutoff_date' | 'as_of_now';
 export type AdvanceReconciliationStatus = 'active' | 'reversed';
@@ -156,6 +159,7 @@ export interface AdvanceSource {
   consumptionId: string;
   locationName: string;
   providerName: string;
+  providerCif?: string | null;
   sourceKind: AdvanceSourceKind;
   sourceInvoiceRecordId: string | null;
   sourceInvoiceNumber: string;
@@ -196,6 +200,7 @@ export interface AdvanceAllocation {
   portalBlobId?: string | null;
   portalVerifiedAt?: string | null;
   portalProofRelPath?: string | null;
+  portalUploadState?: AdvancePortalUploadState | null;
 }
 
 export interface AdvanceOverview {
@@ -210,6 +215,14 @@ export interface UploadAdvancePortalProofResult {
   verifiedAt: string;
   portalProofRelPath: string | null;
   siblingUpdatedIds: string[];
+}
+
+export interface VerifyAdvancePortalProofResult {
+  invoiceRecordId: string;
+  outcome: 'confirmed' | 'not_found_on_portal' | 'paid_without_proof' | 'inconclusive';
+  portalBlobId: string | null;
+  verifiedAt: string;
+  messageRo: string;
 }
 
 export interface HiddenInvoiceRecord {

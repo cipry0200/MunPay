@@ -1000,14 +1000,14 @@ describe('Isolated Demo bundle & Zero AI SDKs check', () => {
     expect(allDeps.filter((dep) => forbiddenPatterns.some((re) => re.test(dep)))).toEqual([]);
   });
 
-  it('aligns package.json version with demoData diagnostic appVersion at 0.6.0', () => {
+  it('aligns package.json version with demoData diagnostic appVersion at 0.6.1-beta.1', () => {
     const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
       version: string;
     };
     const buildDemoDiag = (demoDataModule as Record<string, unknown>).buildDemoDiagnostics as
       | ((browser: unknown) => { appVersion: string })
       | undefined;
-    expect(pkg.version).toBe('0.6.0');
+    expect(pkg.version).toBe('0.6.1-beta.1');
     if (typeof buildDemoDiag === 'function') {
       const diag = buildDemoDiag({
         found: true,

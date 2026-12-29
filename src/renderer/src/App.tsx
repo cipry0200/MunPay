@@ -49,6 +49,7 @@ import type {
   SyncProgressEvent,
   UpdateSettingsInput,
   UploadAdvancePortalProofResult,
+  VerifyAdvancePortalProofResult,
   WhatsAppMessageKind,
   WhatsAppMode,
   WhatsAppSessionStatus
@@ -79,6 +80,10 @@ import { OnboardingSheet } from './screens/OnboardingSheet';
 import { PlataAsistataSheet, type AssistedSheetMode } from './screens/PlataAsistataSheet';
 import { SetariScreen, type ThemeChoice } from './screens/SetariScreen';
 import { classifyStartBatchCatchOutcome } from './utils/batch-catch-state';
+import {
+  formatBatchAdvanceAllocationSummaryRo,
+  recomputeDemoInvoicesWithAdvances as recomputeDemoInvoicesWithAdvancesHelper
+} from './utils/advance-helpers';
 import { detectPlatform, splitFriendlyError } from './utils/formatters';
 import {
   createCoalescedRefreshController,
@@ -251,24 +256,41 @@ export const App: React.FC = () => {
   }, [snapshot.portalAccounts, settings.activePortalAccountId]);
 
   const scopedSnapshot = useMemo<DashboardSnapshot>(() => {
-    if (!activePortalAccountId || snapshot.portalAccounts.length < 2) {
+    const activeAccount = activePortalAccountId
+      ? snapshot.portalAccounts.find((a) => a.id === activePortalAccountId) ?? null
+      : null;
+
+    if (!activeAccount) {
       return snapshot;
     }
+
+    const activeSyncTimestamps = {
+      lastAnafSyncAt: activeAccount.lastAnafSyncAt ?? null,
+      lastLocalSyncAt: activeAccount.lastSyncAt ?? null
+    };
+
+    if (snapshot.portalAccounts.length < 2) {
+      return {
+        ...snapshot,
+        ...activeSyncTimestamps
+      };
+    }
+
     const invoices = snapshot.invoices.filter(
-      (i) => i.portalAccountId === activePortalAccountId
+      (i) => i.portalAccountId === activeAccount.id
     );
     const locations = snapshot.locations.filter(
-      (l) => l.portalAccountId === activePortalAccountId
+      (l) => l.portalAccountId === activeAccount.id
     );
     const attentionItems = snapshot.attentionItems.filter(
-      (a) => a.portalAccountId === activePortalAccountId
+      (a) => a.portalAccountId === activeAccount.id
     );
     const advanceSources = (snapshot.advanceSources ?? []).filter(
-      (s) => s.portalAccountId === activePortalAccountId
+      (s) => s.portalAccountId === activeAccount.id
     );
     const activeSourceIds = new Set(advanceSources.map((s) => s.id));
     const advanceAllocations = (snapshot.advanceAllocations ?? []).filter(
-      (a) => a.portalAccountId === activePortalAccountId
+      (a) => a.portalAccountId === activeAccount.id
     );
     const advanceReconciliations = (snapshot.advanceReconciliations ?? []).filter((r) =>
       activeSourceIds.has(r.advanceSourceId)
@@ -282,6 +304,8 @@ export const App: React.FC = () => {
             !i.activeTransferId &&
             !i.isHidden &&
             !i.advanceOverAllocated &&
+            !i.advanceDoubleCountingConflict &&
+            i.advancePortalUploadState !== 'pending_uncertain' &&
             getInvoiceNetToPayBani(i) > 0n
         )
         .reduce((acc, i) => acc + getInvoiceNetToPayBani(i), 0n)
@@ -291,6 +315,7 @@ export const App: React.FC = () => {
     );
     return {
       ...snapshot,
+      ...activeSyncTimestamps,
       locations,
       invoices,
       attentionItems,
@@ -684,11 +709,15 @@ export const App: React.FC = () => {
       try {
         if (isDemoMode) {
           await new Promise((r) => window.setTimeout(r, 700));
+          const nowIso = new Date().toISOString();
           setDemoBundle((prev) => ({
             ...prev,
             snapshot: {
               ...prev.snapshot,
-              lastLocalSyncAt: new Date().toISOString(),
+              portalAccounts: prev.snapshot.portalAccounts.map((a) =>
+                !targetAccountId || a.id === targetAccountId ? { ...a, lastSyncAt: nowIso } : a
+              ),
+              lastLocalSyncAt: nowIso,
               postRestoreSyncRequired: false,
               postRestoreSyncReasonRo: null
             },
@@ -3174,6 +3203,8 @@ export const App: React.FC = () => {
           !i.activeTransferId &&
           !i.isHidden &&
           !i.advanceOverAllocated &&
+          !i.advanceDoubleCountingConflict &&
+          i.advancePortalUploadState !== 'pending_uncertain' &&
           getInvoiceNetToPayBani(i) > 0n
       ).length,
     [scopedSnapshot.invoices]
@@ -3183,34 +3214,15 @@ export const App: React.FC = () => {
     (
       invoices: InvoiceRecord[],
       sources: AdvanceSource[],
-      allocations: AdvanceAllocation[]
+      allocations: AdvanceAllocation[],
+      reconciliations: AdvanceReconciliation[] = []
     ): { invoices: InvoiceRecord[]; totalPayableBani: string } => {
-      const coveredMap = new Map<string, bigint>();
-      for (const a of allocations) {
-        if (a.status !== 'active') continue;
-        coveredMap.set(
-          a.targetInvoiceRecordId,
-          (coveredMap.get(a.targetInvoiceRecordId) ?? 0n) + stringToBani(a.allocatedBani)
-        );
-      }
-      const nextInvoices = invoices.map((inv) => {
-        const covered = coveredMap.get(inv.id) ?? 0n;
-        const base = { ...inv };
-        delete base.advanceCoveredBani;
-        delete base.netToPayBani;
-        delete base.advanceOverAllocated;
-        delete base.advancePortalPaidConflict;
-        if (covered > 0n) {
-          const rem = stringToBani(inv.remainingBani);
-          base.advanceCoveredBani = baniToString(covered);
-          base.netToPayBani = baniToString(
-            inv.isPaid ? 0n : rem > covered ? rem - covered : 0n
-          );
-          if (!inv.isPaid && rem < covered) base.advanceOverAllocated = true;
-          if (inv.isPaid && !inv.activeTransferId) base.advancePortalPaidConflict = true;
-        }
-        return base;
-      });
+      const nextInvoices = recomputeDemoInvoicesWithAdvancesHelper(
+        invoices,
+        sources,
+        allocations,
+        reconciliations
+      );
       const totalPayableBani = baniToString(
         nextInvoices
           .filter(
@@ -3220,11 +3232,12 @@ export const App: React.FC = () => {
               !i.activeTransferId &&
               !i.isHidden &&
               !i.advanceOverAllocated &&
+              !i.advanceDoubleCountingConflict &&
+              i.advancePortalUploadState !== 'pending_uncertain' &&
               getInvoiceNetToPayBani(i) > 0n
           )
           .reduce((acc, i) => acc + getInvoiceNetToPayBani(i), 0n)
       );
-      void sources;
       return { invoices: nextInvoices, totalPayableBani };
     },
     []
@@ -3236,6 +3249,7 @@ export const App: React.FC = () => {
       consumptionId: string;
       locationName?: string;
       providerName?: string;
+      allowAnyProvider?: boolean;
       sourceKind: AdvanceSourceKind;
       sourceInvoiceRecordId?: string;
       sourceInvoiceNumber?: string;
@@ -3250,8 +3264,10 @@ export const App: React.FC = () => {
       };
     }): Promise<AdvanceSource> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const created = await window.api.createAdvanceSource(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Sursa de avans a fost salvată.');
         return created;
       }
@@ -3260,6 +3276,17 @@ export const App: React.FC = () => {
         (l) =>
           l.portalAccountId === input.portalAccountId && l.consumptionId === input.consumptionId
       );
+      const sourceInv = input.sourceInvoiceRecordId
+        ? demoBundle.snapshot.invoices.find((inv) => inv.id === input.sourceInvoiceRecordId)
+        : undefined;
+      const resolvedProviderName = input.allowAnyProvider
+        ? ''
+        : (input.providerName?.trim() || (input.sourceKind === 'invoice_paid' ? sourceInv?.providerName?.trim() ?? '' : ''));
+      if (!input.allowAnyProvider && !resolvedProviderName) {
+        throw new Error(
+          'Selectează un furnizor pentru acest avans sau bifează explicit „Valabil pentru orice furnizor”.'
+        );
+      }
       const createdId = `demo_adv_${Date.now()}`;
       const initCp: AdvanceReconciliation | null = input.initialCheckpoint
         ? {
@@ -3289,11 +3316,13 @@ export const App: React.FC = () => {
         portalAccountId: input.portalAccountId,
         consumptionId: input.consumptionId,
         locationName: input.locationName || loc?.name || input.consumptionId,
-        providerName: input.providerName ?? '',
+        providerName: resolvedProviderName,
+        providerCif: input.allowAnyProvider ? null : (sourceInv?.cif ?? null),
         sourceKind: input.sourceKind,
         sourceInvoiceRecordId: input.sourceInvoiceRecordId ?? null,
         sourceInvoiceNumber: input.sourceInvoiceNumber ?? '',
         sourceTransferId: null,
+        sourceIssueDate: sourceInv?.issueDate ?? null,
         initialAmountBani: input.initialAmountBani,
         consumedBani: '0',
         remainingBani: initCp
@@ -3321,7 +3350,13 @@ export const App: React.FC = () => {
       showToast('Sursă de avans adăugată (mod demonstrativ).');
       return created;
     },
-    [isDemoMode, demoBundle.snapshot.locations, refreshRealState, showToast]
+    [
+      isDemoMode,
+      demoBundle.snapshot.locations,
+      demoBundle.snapshot.invoices,
+      getRefreshController,
+      showToast
+    ]
   );
 
   const handleRecordAdvanceCheckpoint = useCallback(
@@ -3334,9 +3369,11 @@ export const App: React.FC = () => {
       note?: string;
     }): Promise<{ source: AdvanceSource; reconciliation: AdvanceReconciliation }> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.recordAdvanceCheckpoint(input);
-        await refreshRealState();
-        showToast('Reperul contabil a fost salvat.');
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
+        showToast('Soldul confirmat a fost salvat.');
         return res;
       }
       const src = (demoBundle.snapshot.advanceSources ?? []).find(
@@ -3380,17 +3417,28 @@ export const App: React.FC = () => {
         anchorBalanceBani: baniToString(bal.anchorBalanceBani),
         updatedAt: now
       };
-      setDemoBundle((prev) => ({
-        ...prev,
-        snapshot: {
-          ...prev.snapshot,
-          advanceReconciliations: allRecons,
-          advanceSources: (prev.snapshot.advanceSources ?? []).map((s) =>
-            s.id === src.id ? updatedSource : s
-          )
-        }
-      }));
-      showToast('Reper contabil salvat (mod demonstrativ).');
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) =>
+          s.id === src.id ? updatedSource : s
+        );
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          prev.snapshot.advanceAllocations ?? [],
+          allRecons
+        );
+        return {
+          ...prev,
+          snapshot: {
+            ...prev.snapshot,
+            advanceReconciliations: allRecons,
+            advanceSources: nextSources,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
+        };
+      });
+      showToast('Sold confirmat salvat (mod demonstrativ).');
       return { source: updatedSource, reconciliation: recon };
     },
     [
@@ -3398,7 +3446,8 @@ export const App: React.FC = () => {
       demoBundle.snapshot.advanceSources,
       demoBundle.snapshot.advanceReconciliations,
       demoBundle.snapshot.advanceAllocations,
-      refreshRealState,
+      recomputeDemoInvoicesWithAdvances,
+      getRefreshController,
       showToast
     ]
   );
@@ -3413,9 +3462,11 @@ export const App: React.FC = () => {
       note?: string;
     }): Promise<{ source: AdvanceSource; reconciliation: AdvanceReconciliation }> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.recordAdvanceAdjustment(input);
-        await refreshRealState();
-        showToast('Ajustarea din avans a fost salvată.');
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
+        showToast('Consumul anterior a fost salvat.');
         return res;
       }
       const src = (demoBundle.snapshot.advanceSources ?? []).find(
@@ -3459,17 +3510,28 @@ export const App: React.FC = () => {
         anchorBalanceBani: baniToString(bal.anchorBalanceBani),
         updatedAt: now
       };
-      setDemoBundle((prev) => ({
-        ...prev,
-        snapshot: {
-          ...prev.snapshot,
-          advanceReconciliations: allRecons,
-          advanceSources: (prev.snapshot.advanceSources ?? []).map((s) =>
-            s.id === src.id ? updatedSource : s
-          )
-        }
-      }));
-      showToast('Ajustare salvată (mod demonstrativ).');
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) =>
+          s.id === src.id ? updatedSource : s
+        );
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          prev.snapshot.advanceAllocations ?? [],
+          allRecons
+        );
+        return {
+          ...prev,
+          snapshot: {
+            ...prev.snapshot,
+            advanceReconciliations: allRecons,
+            advanceSources: nextSources,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
+        };
+      });
+      showToast('Consum anterior salvat (mod demonstrativ).');
       return { source: updatedSource, reconciliation: recon };
     },
     [
@@ -3477,7 +3539,8 @@ export const App: React.FC = () => {
       demoBundle.snapshot.advanceSources,
       demoBundle.snapshot.advanceReconciliations,
       demoBundle.snapshot.advanceAllocations,
-      refreshRealState,
+      recomputeDemoInvoicesWithAdvances,
+      getRefreshController,
       showToast
     ]
   );
@@ -3488,8 +3551,10 @@ export const App: React.FC = () => {
       note?: string;
     }): Promise<{ source: AdvanceSource; reconciliation: AdvanceReconciliation }> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.reverseAdvanceReconciliation(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Înregistrarea a fost anulată.', 'info');
         return res;
       }
@@ -3527,16 +3592,27 @@ export const App: React.FC = () => {
         anchorBalanceBani: baniToString(bal.anchorBalanceBani),
         updatedAt: now
       };
-      setDemoBundle((prev) => ({
-        ...prev,
-        snapshot: {
-          ...prev.snapshot,
-          advanceReconciliations: allRecons,
-          advanceSources: (prev.snapshot.advanceSources ?? []).map((s) =>
-            s.id === src.id ? updatedSource : s
-          )
-        }
-      }));
+      setDemoBundle((prev) => {
+        const nextSources = (prev.snapshot.advanceSources ?? []).map((s) =>
+          s.id === src.id ? updatedSource : s
+        );
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          prev.snapshot.advanceAllocations ?? [],
+          allRecons
+        );
+        return {
+          ...prev,
+          snapshot: {
+            ...prev.snapshot,
+            advanceReconciliations: allRecons,
+            advanceSources: nextSources,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
+        };
+      });
       showToast('Înregistrare anulată (mod demonstrativ).', 'info');
       return { source: updatedSource, reconciliation: updatedRecon };
     },
@@ -3545,7 +3621,8 @@ export const App: React.FC = () => {
       demoBundle.snapshot.advanceSources,
       demoBundle.snapshot.advanceReconciliations,
       demoBundle.snapshot.advanceAllocations,
-      refreshRealState,
+      recomputeDemoInvoicesWithAdvances,
+      getRefreshController,
       showToast
     ]
   );
@@ -3557,8 +3634,10 @@ export const App: React.FC = () => {
       reconciliationId?: string;
     }): Promise<UploadAdvancePortalProofResult> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.uploadAdvancePortalProof(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Dovada avansului a fost încărcată pe portal.');
         return res;
       }
@@ -3569,7 +3648,12 @@ export const App: React.FC = () => {
           ...prev.snapshot,
           advanceAllocations: (prev.snapshot.advanceAllocations ?? []).map((a) =>
             a.targetInvoiceRecordId === input.invoiceRecordId
-              ? { ...a, portalBlobId: 'demo-blob', portalVerifiedAt: now }
+              ? {
+                  ...a,
+                  portalBlobId: 'demo-blob',
+                  portalVerifiedAt: now,
+                  portalUploadState: 'confirmed'
+                }
               : a
           ),
           invoices: prev.snapshot.invoices.map((inv) =>
@@ -3578,8 +3662,10 @@ export const App: React.FC = () => {
                   ...inv,
                   isPaid: true,
                   classification: 'PAID',
+                  documentsBlobId: 'demo-blob',
                   advancePortalBlobId: 'demo-blob',
-                  advancePortalVerifiedAt: now
+                  advancePortalVerifiedAt: now,
+                  advancePortalUploadState: 'confirmed'
                 }
               : inv
           )
@@ -3594,7 +3680,63 @@ export const App: React.FC = () => {
         siblingUpdatedIds: []
       };
     },
-    [isDemoMode, refreshRealState, showToast]
+    [isDemoMode, getRefreshController, showToast]
+  );
+
+  const handleVerifyAdvancePortalProof = useCallback(
+    async (invoice: InvoiceRecord): Promise<VerifyAdvancePortalProofResult> => {
+      if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
+        const res = await window.api.verifyAdvancePortalProof({ invoiceRecordId: invoice.id });
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
+        showToast(
+          res.messageRo,
+          res.outcome === 'confirmed' ? 'success' : 'info'
+        );
+        return res;
+      }
+      const now = new Date().toISOString();
+      setDemoBundle((prev) => ({
+        ...prev,
+        snapshot: {
+          ...prev.snapshot,
+          advanceAllocations: (prev.snapshot.advanceAllocations ?? []).map((a) =>
+            a.targetInvoiceRecordId === invoice.id && a.portalUploadState === 'pending_uncertain'
+              ? {
+                  ...a,
+                  portalBlobId: a.portalBlobId || 'demo-blob-verified',
+                  portalVerifiedAt: a.portalVerifiedAt || now,
+                  portalUploadState: 'confirmed'
+                }
+              : a
+          ),
+          invoices: prev.snapshot.invoices.map((inv) =>
+            inv.id === invoice.id
+              ? {
+                  ...inv,
+                  isPaid: true,
+                  classification: 'PAID',
+                  documentsBlobId: inv.documentsBlobId || 'demo-blob-verified',
+                  advancePortalBlobId: inv.advancePortalBlobId || 'demo-blob-verified',
+                  advancePortalVerifiedAt: inv.advancePortalVerifiedAt || now,
+                  advancePortalUploadState: 'confirmed'
+                }
+              : inv
+          )
+        }
+      }));
+      const messageRo = `Confirmat pe portal (mod demonstrativ): factura ${invoice.invoiceNumber} este achitată și are dovada atașată.`;
+      showToast(messageRo, 'success');
+      return {
+        invoiceRecordId: invoice.id,
+        outcome: 'confirmed',
+        portalBlobId: 'demo-blob-verified',
+        verifiedAt: now,
+        messageRo
+      };
+    },
+    [isDemoMode, getRefreshController, showToast]
   );
 
   const handleAllocateAdvanceBatch = useCallback(
@@ -3608,17 +3750,21 @@ export const App: React.FC = () => {
       skippedInvoiceIds: string[];
     }> => {
       if (!isDemoMode) {
+        const preInvoices = realSnapshotRef.current.invoices;
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.allocateAdvanceBatch(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         setSelectionClearToken((n) => n + 1);
-        const count = res.allocations.length;
         showToast(
-          count === 1
-            ? '1 factură a fost acoperită din avans.'
-            : `${count} facturi au fost acoperite din avans.`
+          formatBatchAdvanceAllocationSummaryRo(res, {
+            invoices: preInvoices,
+            invoiceTiming: 'pre_allocation'
+          })
         );
         return res;
       }
+      const preDemoInvoices = demoBundle.snapshot.invoices;
       const src = (demoBundle.snapshot.advanceSources ?? []).find(
         (s) => s.id === input.advanceSourceId
       );
@@ -3723,7 +3869,8 @@ export const App: React.FC = () => {
         const recomputed = recomputeDemoInvoicesWithAdvances(
           prev.snapshot.invoices,
           nextSources,
-          nextAllocs
+          nextAllocs,
+          prev.snapshot.advanceReconciliations ?? []
         );
         return {
           ...prev,
@@ -3737,11 +3884,11 @@ export const App: React.FC = () => {
         };
       });
       setSelectionClearToken((n) => n + 1);
-      showToast(
-        allocations.length === 1
-          ? '1 factură acoperită din avans (mod demonstrativ).'
-          : `${allocations.length} facturi acoperite din avans (mod demonstrativ).`
+      const demoSummary = formatBatchAdvanceAllocationSummaryRo(
+        { allocations, skippedInvoiceIds },
+        { invoices: preDemoInvoices, invoiceTiming: 'pre_allocation' }
       );
+      showToast(`${demoSummary.replace(/\.$/, '')} (mod demonstrativ).`);
       return { source: updatedSource, allocations, skippedInvoiceIds };
     },
     [
@@ -3750,7 +3897,7 @@ export const App: React.FC = () => {
       demoBundle.snapshot.advanceAllocations,
       demoBundle.snapshot.invoices,
       recomputeDemoInvoicesWithAdvances,
-      refreshRealState,
+      getRefreshController,
       showToast
     ]
   );
@@ -3758,8 +3905,10 @@ export const App: React.FC = () => {
   const handleArchiveAdvanceSource = useCallback(
     async (advanceSourceId: string): Promise<AdvanceSource> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const archived = await window.api.archiveAdvanceSource(advanceSourceId);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Sursa de avans a fost arhivată.', 'info');
         return archived;
       }
@@ -3770,15 +3919,26 @@ export const App: React.FC = () => {
           updated = { ...s, status: 'archived', updatedAt: new Date().toISOString() };
           return updated;
         });
+        const recomputed = recomputeDemoInvoicesWithAdvances(
+          prev.snapshot.invoices,
+          nextSources,
+          prev.snapshot.advanceAllocations ?? [],
+          prev.snapshot.advanceReconciliations ?? []
+        );
         return {
           ...prev,
-          snapshot: { ...prev.snapshot, advanceSources: nextSources }
+          snapshot: {
+            ...prev.snapshot,
+            advanceSources: nextSources,
+            invoices: recomputed.invoices,
+            totalPayableBani: recomputed.totalPayableBani
+          }
         };
       });
       showToast('Sursă de avans arhivată (mod demonstrativ).', 'info');
       return updated;
     },
-    [isDemoMode, refreshRealState, showToast]
+    [isDemoMode, recomputeDemoInvoicesWithAdvances, getRefreshController, showToast]
   );
 
   const handleAllocateAdvance = useCallback(
@@ -3789,8 +3949,10 @@ export const App: React.FC = () => {
       note?: string;
     }): Promise<{ source: AdvanceSource; allocation: AdvanceAllocation }> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.allocateAdvance(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Suma a fost scăzută din avans.');
         return res;
       }
@@ -3831,7 +3993,8 @@ export const App: React.FC = () => {
         const recomputed = recomputeDemoInvoicesWithAdvances(
           prev.snapshot.invoices,
           nextSources,
-          nextAllocs
+          nextAllocs,
+          prev.snapshot.advanceReconciliations ?? []
         );
         return {
           ...prev,
@@ -3852,7 +4015,7 @@ export const App: React.FC = () => {
       demoBundle.snapshot.invoices,
       demoBundle.snapshot.advanceSources,
       recomputeDemoInvoicesWithAdvances,
-      refreshRealState,
+      getRefreshController,
       showToast
     ]
   );
@@ -3863,8 +4026,10 @@ export const App: React.FC = () => {
       note?: string;
     }): Promise<{ source: AdvanceSource; allocation: AdvanceAllocation }> => {
       if (!isDemoMode) {
+        getRefreshController();
+        const seqBefore = refreshControllerRef.current!.getSnapshotSeq();
         const res = await window.api.reverseAdvanceAllocation(input);
-        await refreshRealState();
+        await refreshControllerRef.current!.refreshIfNoPushSince(seqBefore);
         showToast('Alocarea din avans a fost anulată.', 'info');
         return res;
       }
@@ -3899,7 +4064,8 @@ export const App: React.FC = () => {
         const recomputed = recomputeDemoInvoicesWithAdvances(
           prev.snapshot.invoices,
           nextSources,
-          nextAllocs
+          nextAllocs,
+          prev.snapshot.advanceReconciliations ?? []
         );
         return {
           ...prev,
@@ -3920,7 +4086,7 @@ export const App: React.FC = () => {
       demoBundle.snapshot.advanceAllocations,
       demoBundle.snapshot.advanceSources,
       recomputeDemoInvoicesWithAdvances,
-      refreshRealState,
+      getRefreshController,
       showToast
     ]
   );
@@ -4013,6 +4179,7 @@ export const App: React.FC = () => {
             onOpenAdvanceUploadProof={(inv) =>
               setAdvanceModalMode({ kind: 'upload_advance_proof', invoice: inv })
             }
+            onVerifyAdvancePortalProof={handleVerifyAdvancePortalProof}
             onOpenAdvanceManageLocation={(locInfo) =>
               setAdvanceModalMode({ kind: 'manage_location', ...locInfo })
             }
@@ -4712,6 +4879,7 @@ export const App: React.FC = () => {
             await window.api.openAdvanceDocument(reconciliationId);
           }}
           onUploadAdvancePortalProof={handleUploadAdvancePortalProof}
+          onVerifyAdvancePortalProof={handleVerifyAdvancePortalProof}
           onClose={() => setAdvanceModalMode(null)}
         />
       ) : null}

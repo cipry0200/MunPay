@@ -46,6 +46,7 @@ import type {
   SyncProgressEvent,
   UpdateSettingsInput,
   UploadAdvancePortalProofResult,
+  VerifyAdvancePortalProofResult,
   WhatsAppSessionStatus
 } from './types';
 
@@ -145,28 +146,62 @@ export const InitialAdvanceCheckpointSchema = z.object({
   note: z.string().trim().max(240).optional()
 });
 
-export const CreateAdvanceSourceSchema = z.object({
-  portalAccountId: z.string().min(1).max(64),
-  consumptionId: z.string().min(1).max(32),
-  locationName: z.string().trim().max(160).optional(),
-  providerName: z.string().trim().max(160).optional(),
-  sourceKind: z.enum(['invoice_paid', 'manual_credit']),
-  sourceInvoiceRecordId: z.string().min(1).max(160).optional(),
-  sourceInvoiceNumber: z.string().trim().max(80).optional(),
-  sourceTransferId: z.string().min(1).max(80).optional(),
-  initialAmountBani: PositiveBaniSchema,
-  note: z.string().trim().max(240).optional(),
-  initialCheckpoint: InitialAdvanceCheckpointSchema.optional()
-});
+export const CreateAdvanceSourceSchema = z
+  .object({
+    portalAccountId: z.string().min(1).max(64),
+    consumptionId: z.string().min(1).max(32),
+    locationName: z.string().trim().max(160).optional(),
+    providerName: z.string().trim().max(160).optional(),
+    allowAnyProvider: z.boolean().optional(),
+    sourceKind: z.enum(['invoice_paid', 'manual_credit']),
+    sourceInvoiceRecordId: z.string().min(1).max(160).optional(),
+    sourceInvoiceNumber: z.string().trim().max(80).optional(),
+    sourceTransferId: z.string().min(1).max(80).optional(),
+    initialAmountBani: PositiveBaniSchema,
+    note: z.string().trim().max(240).optional(),
+    initialCheckpoint: InitialAdvanceCheckpointSchema.optional()
+  })
+  .superRefine((data, ctx) => {
+    const providerMissing = !data.providerName?.trim();
+    if (
+      !data.allowAnyProvider &&
+      ((data.sourceKind === 'manual_credit' && providerMissing) ||
+        (data.sourceKind === 'invoice_paid' && data.providerName !== undefined && providerMissing))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['providerName'],
+        message:
+          'Selectează un furnizor pentru acest avans sau bifează explicit „Valabil pentru orice furnizor”.'
+      });
+    }
+  });
 
 export const UpdateAdvanceSourceSchema = z
   .object({
     advanceSourceId: z.string().min(1).max(80),
     providerName: z.string().trim().max(160).optional(),
+    allowAnyProvider: z.boolean().optional(),
     note: z.string().trim().max(240).optional()
   })
-  .refine((data) => data.providerName !== undefined || data.note !== undefined, {
-    message: 'Specificați furnizorul sau o notă de actualizat.'
+  .refine(
+    (data) =>
+      data.providerName !== undefined ||
+      data.allowAnyProvider !== undefined ||
+      data.note !== undefined,
+    {
+      message: 'Specificați furnizorul sau o notă de actualizat.'
+    }
+  )
+  .superRefine((data, ctx) => {
+    if (data.providerName !== undefined && !data.providerName.trim() && data.allowAnyProvider !== true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['providerName'],
+        message:
+          'Selectează un furnizor sau bifează explicit „Valabil pentru orice furnizor”.'
+      });
+    }
   });
 
 export const RecordAdvanceCheckpointSchema = z.object({
@@ -200,6 +235,10 @@ export const UploadAdvancePortalProofSchema = z.object({
   invoiceRecordId: z.string().min(1).max(160),
   filePath: z.string().trim().min(1).max(1024).optional(),
   reconciliationId: z.string().min(1).max(80).optional()
+});
+
+export const VerifyAdvancePortalProofSchema = z.object({
+  invoiceRecordId: z.string().min(1).max(160)
 });
 
 export const ArchiveAdvanceSourceSchema = z.object({
@@ -562,6 +601,7 @@ export const IPC_CHANNELS = {
   advancePickDocumentFile: 'advance:pickDocumentFile',
   advanceOpenDocument: 'advance:openDocument',
   advanceUploadPortalProof: 'advance:uploadPortalProof',
+  advanceVerifyPortalProof: 'advance:verifyPortalProof',
 
   // Bank & Batch Payment
   bankDiscoverSourceAccounts: 'bank:discoverSourceAccounts',
@@ -692,6 +732,9 @@ export interface WindowApi {
   uploadAdvancePortalProof(
     input: z.infer<typeof UploadAdvancePortalProofSchema>
   ): Promise<UploadAdvancePortalProofResult>;
+  verifyAdvancePortalProof(
+    input: z.infer<typeof VerifyAdvancePortalProofSchema>
+  ): Promise<VerifyAdvancePortalProofResult>;
 
   // Bank & Batch Payment
   discoverSourceAccounts(): Promise<SourceAccountInfo[]>;

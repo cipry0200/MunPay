@@ -337,6 +337,8 @@ export interface ILedgerStore {
     consumptionId: string;
     locationName?: string;
     providerName?: string;
+    providerCif?: string | null;
+    allowAnyProvider?: boolean;
     sourceKind: AdvanceSourceKind;
     sourceInvoiceRecordId?: string | null;
     sourceInvoiceNumber?: string;
@@ -357,6 +359,8 @@ export interface ILedgerStore {
   updateAdvanceSource?(input: {
     advanceSourceId: string;
     providerName?: string;
+    providerCif?: string | null;
+    allowAnyProvider?: boolean;
     note?: string;
   }): AdvanceSource;
   archiveAdvanceSource?(advanceSourceId: string): AdvanceSource;
@@ -405,11 +409,21 @@ export interface ILedgerStore {
     reconciliationId: string,
     note?: string
   ): { source: AdvanceSource; reconciliation: AdvanceReconciliation };
+  markAdvanceAllocationsPortalUploadPending?(input: {
+    targetInvoiceRecordId: string;
+    startedAt?: string;
+    portalProofRelPath?: string | null;
+  }): void;
   markAdvanceAllocationsPortalUploaded?(input: {
     targetInvoiceRecordId: string;
     portalBlobId: string | null;
     verifiedAt: string;
     portalProofRelPath: string | null;
+  }): void;
+  clearAdvanceAllocationsPortalUploadPending?(input: {
+    targetInvoiceRecordId: string;
+    checkedAt: string;
+    reasonRo: string;
   }): void;
 }
 

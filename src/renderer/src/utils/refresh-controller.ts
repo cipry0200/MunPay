@@ -39,6 +39,15 @@ export interface CoalescedRefreshController<TSnapshot> {
   refresh: () => Promise<TSnapshot | null>;
   onDashboardEvent: (snapshot: TSnapshot) => void;
   isInFlight: () => boolean;
+  /** Monotonic counter incremented on every accepted/applied snapshot push or refresh completion. */
+  getSnapshotSeq: () => number;
+  /**
+   * Checks whether a `dashboardUpdated` push has already arrived since `seqBefore`.
+   * - If a push was already applied (or completes in an in-flight trailing refresh),
+   *   skips launching a redundant reload and returns `false`.
+   * - Otherwise triggers `refresh()` once, awaits it, and returns `true`.
+   */
+  refreshIfNoPushSince: (seqBefore: number) => Promise<boolean>;
 }
 
 export function createCoalescedRefreshController<
@@ -52,6 +61,10 @@ export function createCoalescedRefreshController<
 ): CoalescedRefreshController<TSnapshot> {
   let snapshotSeq = 0;
   let transfersSeq = 0;
+  let appliedSnapshotSeq = 0;
+  let pushVersion = 0;
+  let lastAppliedPushVersion = 0;
+  let lastPushSnapshotSeq = 0;
   let inFlightPromise: Promise<TSnapshot | null> | null = null;
   let trailingNeeded = false;
   let lastSnapshot: TSnapshot | null = null;
@@ -70,6 +83,7 @@ export function createCoalescedRefreshController<
           lastAttemptSucceeded = false;
           const sSeq = ++snapshotSeq;
           const tSeq = ++transfersSeq;
+          const iterPushVersion = pushVersion;
           try {
             const full = await deps.fetchFullState();
             lastAttemptSucceeded = true;
@@ -81,6 +95,11 @@ export function createCoalescedRefreshController<
                 browser: full.browser,
                 batch: full.batch
               });
+              appliedSnapshotSeq += 1;
+              if (iterPushVersion > lastAppliedPushVersion) {
+                lastAppliedPushVersion = iterPushVersion;
+                lastPushSnapshotSeq = appliedSnapshotSeq;
+              }
             }
             if (tSeq === transfersSeq) {
               deps.applyTransfers(full.transfers);
@@ -106,6 +125,7 @@ export function createCoalescedRefreshController<
     if (inFlightPromise !== null) {
       // Never drop events arriving mid-refresh: schedule a trailing full re-read.
       trailingNeeded = true;
+      pushVersion += 1;
       return;
     }
 
@@ -114,6 +134,10 @@ export function createCoalescedRefreshController<
     if (sSeq === snapshotSeq) {
       lastSnapshot = snapshot;
       deps.applySnapshot(snapshot);
+      appliedSnapshotSeq += 1;
+      pushVersion += 1;
+      lastAppliedPushVersion = pushVersion;
+      lastPushSnapshotSeq = appliedSnapshotSeq;
     }
 
     void deps
@@ -126,9 +150,25 @@ export function createCoalescedRefreshController<
       .catch(() => undefined);
   };
 
+  const refreshIfNoPushSince = async (seqBefore: number): Promise<boolean> => {
+    if (lastPushSnapshotSeq > seqBefore) {
+      return false;
+    }
+    if (inFlightPromise !== null && pushVersion > lastAppliedPushVersion) {
+      await inFlightPromise;
+      if (lastPushSnapshotSeq > seqBefore) {
+        return false;
+      }
+    }
+    await refresh();
+    return true;
+  };
+
   return {
     refresh,
     onDashboardEvent,
-    isInFlight: () => inFlightPromise !== null
+    isInFlight: () => inFlightPromise !== null,
+    getSnapshotSeq: () => appliedSnapshotSeq,
+    refreshIfNoPushSince
   };
 }

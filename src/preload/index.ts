@@ -56,6 +56,8 @@ const api: WindowApi = {
     ipcRenderer.invoke(IPC_CHANNELS.advanceOpenDocument, { reconciliationId }),
   uploadAdvancePortalProof: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.advanceUploadPortalProof, input),
+  verifyAdvancePortalProof: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.advanceVerifyPortalProof, input),
 
   // Bank & Batch Payment
   discoverSourceAccounts: () => ipcRenderer.invoke(IPC_CHANNELS.bankDiscoverSourceAccounts),

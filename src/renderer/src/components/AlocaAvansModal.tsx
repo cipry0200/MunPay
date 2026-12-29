@@ -6,24 +6,23 @@ import {
   CheckCircle2,
   ChevronDown,
   Coins,
-  FileCheck2,
   FileSpreadsheet,
   FileUp,
   Info,
   Layers,
+  Lock,
   Paperclip,
   Plus,
-  Receipt,
   RotateCcw,
-  ShieldCheck,
   Wallet,
   X
 } from 'lucide-react';
 import {
-  computeAdvanceSourceBalance,
+  computeInvoiceAdvanceUsage,
+  doesAdvanceSourceMatchProvider,
+  getAllocationUndoLockReason,
   getInvoiceAdvanceCoveredBani,
   getInvoiceNetToPayBani,
-  isAdjustmentPostAnchor,
   isAllocationIncludedInAnchor,
   parseNonNegativeRonInputToBani,
   parseRonInputToBani
@@ -37,15 +36,27 @@ import type {
   AdvanceSourceKind,
   ChurchLocation,
   InvoiceRecord,
-  UploadAdvancePortalProofResult
+  UploadAdvancePortalProofResult,
+  VerifyAdvancePortalProofResult
 } from '@shared/types';
+import { AdvanceFisaCard } from '@renderer/src/components/AdvanceFisaCard';
+import {
+  collectAdvancePortalProofCandidates,
+  isPortalSafeDocFile
+} from '@renderer/src/utils/advance-helpers';
 import { formatRoDate, splitFriendlyError } from '@renderer/src/utils/formatters';
 
 export type AlocaAvansModalMode =
   | { kind: 'allocate'; invoice: InvoiceRecord }
   | { kind: 'allocate_batch'; invoices: InvoiceRecord[] }
   | { kind: 'create_source'; invoice: InvoiceRecord }
-  | { kind: 'manage_location'; portalAccountId: string; consumptionId: string; locationName: string }
+  | {
+      kind: 'manage_location';
+      portalAccountId: string;
+      consumptionId: string;
+      locationName: string;
+      focusSourceId?: string;
+    }
   | { kind: 'upload_advance_proof'; invoice: InvoiceRecord };
 
 export interface AlocaAvansModalProps {
@@ -60,6 +71,7 @@ export interface AlocaAvansModalProps {
     consumptionId: string;
     locationName?: string;
     providerName?: string;
+    allowAnyProvider?: boolean;
     sourceKind: AdvanceSourceKind;
     sourceInvoiceRecordId?: string;
     sourceInvoiceNumber?: string;
@@ -120,6 +132,9 @@ export interface AlocaAvansModalProps {
     filePath?: string;
     reconciliationId?: string;
   }) => Promise<UploadAdvancePortalProofResult>;
+  onVerifyAdvancePortalProof?: (
+    invoice: InvoiceRecord
+  ) => Promise<VerifyAdvancePortalProofResult | void>;
   onClose: () => void;
 }
 
@@ -132,10 +147,8 @@ interface SequentialAllocationRow {
   skipReason?: string;
 }
 
-type TimelineEntry =
-  | { kind: 'checkpoint'; sortKey: string; recon: AdvanceReconciliation }
-  | { kind: 'adjustment'; sortKey: string; recon: AdvanceReconciliation }
-  | { kind: 'allocation'; sortKey: string; alloc: AdvanceAllocation; included: boolean };
+const MAX_PORTAL_DOC_BYTES = 4_194_304;
+const CUSTOM_FILE_CHOICE = '__custom_file__';
 
 function formatBaniForInput(bani: bigint): string {
   const safe = bani < 0n ? 0n : bani;
@@ -156,16 +169,6 @@ function getFileBaseName(pathStr: string): string {
   return pathStr.split(/[\\/]/).pop() || pathStr;
 }
 
-function isPortalSafeDocFile(fileNameOrPath: string): boolean {
-  const lower = fileNameOrPath.trim().toLowerCase();
-  return (
-    lower.endsWith('.pdf') ||
-    lower.endsWith('.jpg') ||
-    lower.endsWith('.jpeg') ||
-    lower.endsWith('.png')
-  );
-}
-
 function isSpreadsheetFile(fileNameOrPath: string): boolean {
   const lower = fileNameOrPath.trim().toLowerCase();
   return lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv');
@@ -181,11 +184,26 @@ function compareInvoicesChronological(a: InvoiceRecord, b: InvoiceRecord): numbe
   return a.id.localeCompare(b.id);
 }
 
+function getProviderMismatchLabel(
+  source: Pick<AdvanceSource, 'providerName'>,
+  reason: string | undefined
+): string {
+  if (reason === 'ambiguous_target') {
+    return 'Furnizor neidentificat pe factură';
+  }
+  return source.providerName.trim()
+    ? `Furnizor diferit (doar ${source.providerName.trim()})`
+    : 'Furnizor diferit';
+}
+
 function getInvoiceIneligibilityReason(
   inv: InvoiceRecord,
   source: AdvanceSource | null,
   locationRule: ChurchLocation['rule'] | undefined,
-  activeAllocSetForSource: Set<string>
+  activeAllocSetForSource: Set<string>,
+  activeLinkedAdjSetForSource: Set<string>,
+  allAllocations: readonly AdvanceAllocation[],
+  allReconciliations: readonly AdvanceReconciliation[]
 ): string | null {
   if (inv.isHidden) return 'Ascunsă';
   if (inv.isPaid) return 'Achitată';
@@ -197,10 +215,32 @@ function getInvoiceIneligibilityReason(
   if (source?.sourceInvoiceRecordId && source.sourceInvoiceRecordId === inv.id) {
     return 'Sursa avansului';
   }
-  if (source && activeAllocSetForSource.has(inv.id)) {
-    return 'Deja alocată din acest avans';
+  if (source) {
+    const provMatch = doesAdvanceSourceMatchProvider(
+      { providerName: source.providerName, providerCif: source.providerCif },
+      { providerName: inv.providerName, providerCif: inv.cif }
+    );
+    if (!provMatch.matches) {
+      return getProviderMismatchLabel(source, provMatch.reason);
+    }
+    if (activeAllocSetForSource.has(inv.id)) {
+      return 'Deja alocată din acest avans';
+    }
+    if (activeLinkedAdjSetForSource.has(inv.id)) {
+      return 'Deja scăzută din acest avans';
+    }
   }
   if (getInvoiceNetToPayBani(inv) <= 0n) return 'Nimic de plată';
+
+  const usage = computeInvoiceAdvanceUsage({
+    invoiceRecordId: inv.id,
+    invoiceGrossBani: inv.sumaBani,
+    allocations: allAllocations,
+    reconciliations: allReconciliations
+  });
+  if (usage.hasDoubleCountingConflict) return 'Conflict avans — necesită verificare';
+  if (usage.remainingEligibleBani <= 0n) return 'Acoperită integral din avans';
+
   return null;
 }
 
@@ -209,7 +249,9 @@ function buildSequentialPreview(
   source: AdvanceSource | null,
   locationRule: ChurchLocation['rule'] | undefined,
   activeAllocSetForSource: Set<string>,
-  uncheckedIds?: Set<string>
+  activeLinkedAdjSetForSource: Set<string>,
+  allAllocations: readonly AdvanceAllocation[],
+  allReconciliations: readonly AdvanceReconciliation[]
 ): {
   rows: SequentialAllocationRow[];
   totalAllocated: bigint;
@@ -231,19 +273,15 @@ function buildSequentialPreview(
 
   for (const inv of targetInvoices) {
     const netToPay = getInvoiceNetToPayBani(inv);
-    if (uncheckedIds?.has(inv.id)) {
-      rows.push({
-        invoice: inv,
-        netToPay,
-        allocated: 0n,
-        bankDiff: netToPay,
-        status: 'skipped',
-        skipReason: 'Deselectată'
-      });
-      continue;
-    }
-
-    const reason = getInvoiceIneligibilityReason(inv, source, locationRule, activeAllocSetForSource);
+    const reason = getInvoiceIneligibilityReason(
+      inv,
+      source,
+      locationRule,
+      activeAllocSetForSource,
+      activeLinkedAdjSetForSource,
+      allAllocations,
+      allReconciliations
+    );
     if (reason) {
       rows.push({
         invoice: inv,
@@ -255,6 +293,15 @@ function buildSequentialPreview(
       });
       continue;
     }
+
+    const usage = computeInvoiceAdvanceUsage({
+      invoiceRecordId: inv.id,
+      invoiceGrossBani: inv.sumaBani,
+      allocations: allAllocations,
+      reconciliations: allReconciliations
+    });
+    const maxForInv =
+      netToPay < usage.remainingEligibleBani ? netToPay : usage.remainingEligibleBani;
 
     const includedInAnchor = isAllocationIncludedInAnchor(
       { targetIssueDate: inv.issueDate, createdAt: '9999-12-31T23:59:59.999Z' },
@@ -275,11 +322,11 @@ function buildSequentialPreview(
     }
 
     const allocated = includedInAnchor
-      ? netToPay
-      : remaining < netToPay
+      ? maxForInv
+      : remaining < maxForInv
         ? remaining
-        : netToPay;
-    const bankDiff = netToPay - allocated;
+        : maxForInv;
+    const bankDiff = netToPay > allocated ? netToPay - allocated : 0n;
     if (!includedInAnchor) {
       remaining -= allocated;
     }
@@ -326,6 +373,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
   onPickAdvanceDocumentFile,
   onOpenAdvanceDocument,
   onUploadAdvancePortalProof,
+  onVerifyAdvancePortalProof,
   onClose
 }) => {
   const firstBatchInvoice = mode.kind === 'allocate_batch' ? mode.invoices[0] ?? null : null;
@@ -413,6 +461,21 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     [locationSources]
   );
 
+  // Focus source resolution for manage_location
+  const focusSourceId = mode.kind === 'manage_location' ? mode.focusSourceId : undefined;
+  const focusedActiveSource = useMemo(() => {
+    if (!focusSourceId) return null;
+    return activeLocationSources.find((s) => s.id === focusSourceId) ?? null;
+  }, [focusSourceId, activeLocationSources]);
+  const otherActiveSources = useMemo(() => {
+    if (!focusedActiveSource) return activeLocationSources;
+    return activeLocationSources.filter((s) => s.id !== focusedActiveSource.id);
+  }, [focusedActiveSource, activeLocationSources]);
+  const focusedArchivedSource = useMemo(() => {
+    if (!focusSourceId || focusedActiveSource) return null;
+    return archivedLocationSources.find((s) => s.id === focusSourceId) ?? null;
+  }, [focusSourceId, focusedActiveSource, archivedLocationSources]);
+
   const activeAllocsBySourceId = useMemo(() => {
     const map = new Map<string, Set<string>>();
     for (const alloc of advanceAllocations) {
@@ -427,27 +490,102 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     return map;
   }, [advanceAllocations]);
 
-  const activeSourcesWithBalance = useMemo(() => {
-    const preferredProvider =
-      mode.kind === 'allocate'
-        ? targetInvoice?.providerName.trim().toLowerCase() ?? ''
-        : mode.kind === 'allocate_batch'
-          ? (batchCommonProvider || batchInvoices[0]?.providerName || '').trim().toLowerCase()
-          : '';
+  const activeLinkedAdjsBySourceId = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const recon of advanceReconciliations) {
+      if (
+        recon.status !== 'active' ||
+        recon.kind !== 'adjustment' ||
+        !recon.linkedInvoiceRecordId ||
+        stringToBani(recon.deltaBani) >= 0n
+      ) {
+        continue;
+      }
+      let set = map.get(recon.advanceSourceId);
+      if (!set) {
+        set = new Set<string>();
+        map.set(recon.advanceSourceId, set);
+      }
+      set.add(recon.linkedInvoiceRecordId);
+    }
+    return map;
+  }, [advanceReconciliations]);
 
-    return activeLocationSources
-      .filter((s) => stringToBani(s.remainingBani) > 0n)
-      .sort((a, b) => {
-        if (preferredProvider) {
-          const aProv = a.providerName.trim().toLowerCase();
-          const bProv = b.providerName.trim().toLowerCase();
-          const aRank = aProv === preferredProvider ? 0 : aProv === '' ? 1 : 2;
-          const bRank = bProv === preferredProvider ? 0 : bProv === '' ? 1 : 2;
-          if (aRank !== bRank) return aRank - bRank;
+  // Strict provider matching for allocate & allocate_batch source pickers
+  const { eligibleSourcesWithBalance, ineligibleSourcesWithBalance } = useMemo(() => {
+    const positive = activeLocationSources.filter((s) => stringToBani(s.remainingBani) > 0n);
+    const eligible: Array<{ source: AdvanceSource; matchRank: number }> = [];
+    const ineligible: Array<{ source: AdvanceSource; reasonRo: string }> = [];
+
+    for (const src of positive) {
+      if (mode.kind === 'allocate' && targetInvoice) {
+        if (src.sourceInvoiceRecordId && src.sourceInvoiceRecordId === targetInvoice.id) {
+          ineligible.push({
+            source: src,
+            reasonRo: 'Această factură este chiar sursa acestui avans'
+          });
+          continue;
         }
-        return a.createdAt.localeCompare(b.createdAt);
-      });
-  }, [activeLocationSources, mode.kind, targetInvoice, batchCommonProvider, batchInvoices]);
+        if (activeLinkedAdjsBySourceId.get(src.id)?.has(targetInvoice.id)) {
+          ineligible.push({
+            source: src,
+            reasonRo: 'Factura are deja un consum anterior înregistrat pe această sursă'
+          });
+          continue;
+        }
+        const match = doesAdvanceSourceMatchProvider(
+          { providerName: src.providerName, providerCif: src.providerCif },
+          { providerName: targetInvoice.providerName, providerCif: targetInvoice.cif }
+        );
+        if (match.matches) {
+          const rank = match.reason === 'cif_match' ? 0 : match.reason === 'name_match' ? 1 : 2;
+          eligible.push({ source: src, matchRank: rank });
+        } else {
+          ineligible.push({
+            source: src,
+            reasonRo: getProviderMismatchLabel(src, match.reason)
+          });
+        }
+      } else if (mode.kind === 'allocate_batch') {
+        const matchesAny = batchInvoices.some((inv) => {
+          const m = doesAdvanceSourceMatchProvider(
+            { providerName: src.providerName, providerCif: src.providerCif },
+            { providerName: inv.providerName, providerCif: inv.cif }
+          );
+          return m.matches;
+        });
+        if (matchesAny || batchInvoices.length === 0) {
+          const isWildcard = !src.providerName.trim() && !src.providerCif?.trim();
+          eligible.push({ source: src, matchRank: isWildcard ? 1 : 0 });
+        } else {
+          ineligible.push({
+            source: src,
+            reasonRo: src.providerName.trim()
+              ? `Furnizor diferit față de facturile selectate (doar ${src.providerName.trim()})`
+              : 'Furnizor diferit față de facturile selectate'
+          });
+        }
+      } else {
+        eligible.push({ source: src, matchRank: 0 });
+      }
+    }
+
+    eligible.sort((a, b) => {
+      if (a.matchRank !== b.matchRank) return a.matchRank - b.matchRank;
+      return a.source.createdAt.localeCompare(b.source.createdAt);
+    });
+
+    return {
+      eligibleSourcesWithBalance: eligible.map((e) => e.source),
+      ineligibleSourcesWithBalance: ineligible
+    };
+  }, [
+    activeLocationSources,
+    mode.kind,
+    targetInvoice,
+    batchInvoices,
+    activeLinkedAdjsBySourceId
+  ]);
 
   const locationInvoices = useMemo(
     () =>
@@ -481,9 +619,9 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     [advanceSources]
   );
 
-  const invoiceById = useMemo(
-    () => new Map(invoices.map((i) => [i.id, i])),
-    [invoices]
+  const reconciliationById = useMemo(
+    () => new Map(advanceReconciliations.map((r) => [r.id, r])),
+    [advanceReconciliations]
   );
 
   const targetActiveAllocations = useMemo(() => {
@@ -493,6 +631,16 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     );
   }, [advanceAllocations, targetInvoice]);
 
+  const targetUsage = useMemo(() => {
+    if (!targetInvoice) return null;
+    return computeInvoiceAdvanceUsage({
+      invoiceRecordId: targetInvoice.id,
+      invoiceGrossBani: targetInvoice.sumaBani,
+      allocations: advanceAllocations,
+      reconciliations: advanceReconciliations
+    });
+  }, [targetInvoice, advanceAllocations, advanceReconciliations]);
+
   const totalLocationAvailableBani = useMemo(
     () =>
       activeLocationSources.reduce((acc, s) => acc + stringToBani(s.remainingBani), 0n),
@@ -500,21 +648,27 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
   );
 
   const [selectedSourceId, setSelectedSourceId] = useState<string>(
-    () => activeSourcesWithBalance[0]?.id ?? ''
+    () => eligibleSourcesWithBalance[0]?.id ?? ''
   );
-  const effectiveSourceId = activeSourcesWithBalance.some((s) => s.id === selectedSourceId)
+  const effectiveSourceId = eligibleSourcesWithBalance.some((s) => s.id === selectedSourceId)
     ? selectedSourceId
-    : activeSourcesWithBalance[0]?.id ?? '';
+    : eligibleSourcesWithBalance[0]?.id ?? '';
   const selectedSource =
-    activeSourcesWithBalance.find((s) => s.id === effectiveSourceId) ?? null;
+    eligibleSourcesWithBalance.find((s) => s.id === effectiveSourceId) ?? null;
 
   const targetNetToPay = targetInvoice ? getInvoiceNetToPayBani(targetInvoice) : 0n;
   const targetCovered = targetInvoice ? getInvoiceAdvanceCoveredBani(targetInvoice) : 0n;
+  const targetMaxAllocatable = useMemo(() => {
+    if (!targetInvoice) return 0n;
+    const ceiling = targetUsage ? targetUsage.remainingEligibleBani : targetNetToPay;
+    return targetNetToPay < ceiling ? targetNetToPay : ceiling;
+  }, [targetInvoice, targetUsage, targetNetToPay]);
+
   const defaultAllocBani = useMemo(() => {
     if (!targetInvoice || !selectedSource) return 0n;
     const avail = stringToBani(selectedSource.remainingBani);
-    return targetNetToPay < avail ? targetNetToPay : avail;
-  }, [targetInvoice, selectedSource, targetNetToPay]);
+    return targetMaxAllocatable < avail ? targetMaxAllocatable : avail;
+  }, [targetInvoice, selectedSource, targetMaxAllocatable]);
 
   const [allocAmountText, setAllocAmountText] = useState<string>(() =>
     defaultAllocBani > 0n ? formatBaniForInput(defaultAllocBani) : ''
@@ -526,7 +680,8 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     () =>
       mode.kind === 'create_source' ||
       ((mode.kind === 'allocate' || mode.kind === 'allocate_batch') &&
-        activeSourcesWithBalance.length === 0)
+        eligibleSourcesWithBalance.length === 0 &&
+        ineligibleSourcesWithBalance.length === 0)
   );
   const [newSourceKind, setNewSourceKind] = useState<AdvanceSourceKind>(() =>
     mode.kind === 'create_source'
@@ -551,64 +706,68 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     }
     return '';
   });
-  const [anyProvider, setAnyProvider] = useState<boolean>(
-    () => mode.kind === 'allocate_batch' && !batchCommonProvider
-  );
+  const locationProviderOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const inv of locationInvoices) {
+      const p = inv.providerName?.trim();
+      if (p) names.add(p);
+    }
+    return [...names].sort((a, b) => a.localeCompare(b, 'ro'));
+  }, [locationInvoices]);
+
+  const [anyProvider, setAnyProvider] = useState(false);
+  const [newSourceProviderChoice, setNewSourceProviderChoice] = useState<string>(() => {
+    if (mode.kind === 'allocate_batch' && batchCommonProvider) return batchCommonProvider;
+    if (targetInvoice?.providerName?.trim()) return targetInvoice.providerName.trim();
+    if (locationProviderOptions.length === 1) return locationProviderOptions[0]!;
+    return '';
+  });
+  const [newSourceCustomProvider, setNewSourceCustomProvider] = useState<string>('');
   const [newSourceNote, setNewSourceNote] = useState('');
   const [includeInitialCp, setIncludeInitialCp] = useState(false);
   const [initCpDate, setInitCpDate] = useState<string>(todayIsoDate);
   const [initCpBalanceText, setInitCpBalanceText] = useState('');
   const [initCpDocPath, setInitCpDocPath] = useState<string | null>(null);
 
-  // Checkpoint panel ("Confirmă sold cu contabilitatea")
-  const [cpOpenSourceId, setCpOpenSourceId] = useState<string | null>(null);
-  const [cpMode, setCpMode] = useState<AdvanceCutoffMode>('cutoff_date');
-  const [cpDate, setCpDate] = useState<string>(todayIsoDate);
-  const [cpBalanceText, setCpBalanceText] = useState('');
-  const [cpDocPath, setCpDocPath] = useState<string | null>(null);
-  const [cpNote, setCpNote] = useState('');
+  // Upload advance proof mode — multi-document candidates via SWARM 2 helper
+  const proofCandidates = useMemo(() => {
+    if (!uploadTargetInvoice) return [];
+    return collectAdvancePortalProofCandidates(
+      uploadTargetInvoice,
+      advanceAllocations,
+      advanceReconciliations,
+      advanceSources
+    ).map((cand) => {
+      const rec = reconciliationById.get(cand.reconciliationId);
+      const sizeBytes = rec?.documentSizeBytes ?? 0;
+      const isOversized = sizeBytes > MAX_PORTAL_DOC_BYTES;
+      return {
+        ...cand,
+        isOversized,
+        isUploadable: cand.isPortalSafe && !isOversized
+      };
+    });
+  }, [
+    uploadTargetInvoice,
+    advanceAllocations,
+    advanceReconciliations,
+    advanceSources,
+    reconciliationById
+  ]);
 
-  // Portal-paid linked adjustment panel ("+ Factură achitată pe portal")
-  const [adjOpenSourceId, setAdjOpenSourceId] = useState<string | null>(null);
-  const [adjLinkedInvoiceId, setAdjLinkedInvoiceId] = useState('');
-  const [adjDate, setAdjDate] = useState<string>(todayIsoDate);
-  const [adjAmountText, setAdjAmountText] = useState('');
-  const [adjNote, setAdjNote] = useState('');
-
-  // Bulk apply inside Fișa avansului
-  const [bulkOpenSourceId, setBulkOpenSourceId] = useState<string | null>(null);
-  const [bulkUncheckedIdsBySource, setBulkUncheckedIdsBySource] = useState<
-    Record<string, string[]>
-  >({});
-  const [bulkNote, setBulkNote] = useState('');
-
-  // Upload advance proof mode state
-  const uploadSourceCheckpoint = useMemo(() => {
-    if (!uploadTargetInvoice) return null;
-    const alloc = advanceAllocations.find(
-      (a) => a.status === 'active' && a.targetInvoiceRecordId === uploadTargetInvoice.id
-    );
-    if (!alloc) return null;
-    const src = sourceById.get(alloc.advanceSourceId);
-    if (src?.activeCheckpoint?.documentRelPath) return src.activeCheckpoint;
-    const anyCpWithDoc = advanceReconciliations.find(
-      (r) =>
-        r.status === 'active' &&
-        r.kind === 'checkpoint' &&
-        r.advanceSourceId === alloc.advanceSourceId &&
-        Boolean(r.documentRelPath)
-    );
-    return anyCpWithDoc ?? null;
-  }, [uploadTargetInvoice, advanceAllocations, sourceById, advanceReconciliations]);
-
-  const [uploadPickedPath, setUploadPickedPath] = useState<string | null>(null);
-  const [useCheckpointDoc, setUseCheckpointDoc] = useState<boolean>(() =>
-    Boolean(
-      uploadSourceCheckpoint?.documentFileName &&
-        isPortalSafeDocFile(uploadSourceCheckpoint.documentFileName) &&
-        (uploadSourceCheckpoint.documentSizeBytes ?? 0) <= 4_194_304
-    )
+  const uploadableProofCandidates = useMemo(
+    () => proofCandidates.filter((c) => c.isUploadable),
+    [proofCandidates]
   );
+
+  // NEVER blindly pre-select the first document when multiple candidates exist!
+  const [selectedProofChoice, setSelectedProofChoice] = useState<string>(() => {
+    if (proofCandidates.length === 1 && proofCandidates[0]!.isUploadable) {
+      return proofCandidates[0]!.reconciliationId;
+    }
+    return '';
+  });
+  const [uploadPickedPath, setUploadPickedPath] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [errorRo, setErrorRo] = useState<string | null>(null);
@@ -634,6 +793,16 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
 
   const allocValidationError = useMemo(() => {
     if (!targetInvoice || !selectedSource) return null;
+    if (targetInvoice.advanceDoubleCountingConflict || targetUsage?.hasDoubleCountingConflict) {
+      return 'Această factură are o neconcordanță de avans (consum dublu) — verifică mai întâi fișa avansului.';
+    }
+    const provMatch = doesAdvanceSourceMatchProvider(
+      { providerName: selectedSource.providerName, providerCif: selectedSource.providerCif },
+      { providerName: targetInvoice.providerName, providerCif: targetInvoice.cif }
+    );
+    if (!provMatch.matches) {
+      return `Sursa selectată nu corespunde furnizorului acestei facturi (${getProviderMismatchLabel(selectedSource, provMatch.reason)}).`;
+    }
     if (!allocAmountText.trim()) return 'Introdu suma pe care vrei să o scazi din avans.';
     if (parsedAllocBani === null || parsedAllocBani <= 0n) {
       return 'Suma trebuie să fie un număr pozitiv (ex: 150,00).';
@@ -642,243 +811,59 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     if (!targetIncludedInAnchor && parsedAllocBani > avail) {
       return `Suma depășește soldul disponibil al avansului (${formatRon(avail)}).`;
     }
-    if (parsedAllocBani > targetNetToPay) {
-      return `Suma depășește restul rămas al facturii (${formatRon(targetNetToPay)}).`;
+    if (parsedAllocBani > targetMaxAllocatable) {
+      return `Suma depășește suma maximă eligibilă rămasă a facturii (${formatRon(targetMaxAllocatable)}).`;
     }
     return null;
-  }, [targetInvoice, selectedSource, allocAmountText, parsedAllocBani, targetNetToPay, targetIncludedInAnchor]);
+  }, [
+    targetInvoice,
+    selectedSource,
+    targetUsage,
+    allocAmountText,
+    parsedAllocBani,
+    targetMaxAllocatable,
+    targetIncludedInAnchor
+  ]);
 
   const batchPreview = useMemo(() => {
     if (mode.kind !== 'allocate_batch') return null;
     const allocSet = selectedSource
       ? activeAllocsBySourceId.get(selectedSource.id) ?? new Set<string>()
       : new Set<string>();
+    const linkedAdjSet = selectedSource
+      ? activeLinkedAdjsBySourceId.get(selectedSource.id) ?? new Set<string>()
+      : new Set<string>();
     return buildSequentialPreview(
       batchInvoices,
       selectedSource,
       locationObj?.rule,
-      allocSet
-    );
-  }, [mode.kind, batchInvoices, selectedSource, locationObj?.rule, activeAllocsBySourceId]);
-
-  function getCandidatesForSource(src: AdvanceSource): InvoiceRecord[] {
-    if (src.status !== 'active' || stringToBani(src.remainingBani) <= 0n) return [];
-    const srcProv = src.providerName.trim().toLowerCase();
-    const allocSet = activeAllocsBySourceId.get(src.id) ?? new Set<string>();
-    return locationInvoices
-      .filter((inv) => {
-        if (srcProv && inv.providerName.trim().toLowerCase() !== srcProv) return false;
-        return (
-          getInvoiceIneligibilityReason(inv, src, locationObj?.rule, allocSet) === null
-        );
-      })
-      .sort(compareInvoicesChronological);
-  }
-
-  function getPaidLinkCandidatesForSource(src: AdvanceSource): InvoiceRecord[] {
-    const srcProv = src.providerName.trim().toLowerCase();
-    const alreadyLinked = new Set(
+      allocSet,
+      linkedAdjSet,
+      advanceAllocations,
       advanceReconciliations
-        .filter((r) => r.status === 'active' && r.advanceSourceId === src.id && r.linkedInvoiceRecordId)
-        .map((r) => r.linkedInvoiceRecordId!)
     );
-    return locationInvoices
-      .filter((inv) => {
-        if (!inv.isPaid || inv.isHidden) return false;
-        if (src.sourceInvoiceRecordId && inv.id === src.sourceInvoiceRecordId) return false;
-        if (alreadyLinked.has(inv.id)) return false;
-        if (srcProv && inv.providerName.trim().toLowerCase() !== srcProv) return false;
-        return stringToBani(inv.sumaBani) > 0n;
-      })
-      .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''));
-  }
+  }, [
+    mode.kind,
+    batchInvoices,
+    selectedSource,
+    locationObj?.rule,
+    activeAllocsBySourceId,
+    activeLinkedAdjsBySourceId,
+    advanceAllocations,
+    advanceReconciliations
+  ]);
 
-  function openCheckpointPanel(src: AdvanceSource) {
-    setBulkOpenSourceId(null);
-    setAdjOpenSourceId(null);
-    setCpOpenSourceId(src.id);
-    setCpMode('cutoff_date');
-    setCpDate(todayIsoDate());
-    setCpBalanceText(formatBaniForInput(stringToBani(src.remainingBani)));
-    setCpDocPath(null);
-    setCpNote('');
-    setErrorRo(null);
-    setFeedbackRo(null);
-  }
-
-  function openAdjustmentPanel(src: AdvanceSource) {
-    setBulkOpenSourceId(null);
-    setCpOpenSourceId(null);
-    const candidates = getPaidLinkCandidatesForSource(src);
-    setAdjOpenSourceId(src.id);
-    setAdjLinkedInvoiceId(candidates[0]?.id ?? '');
-    setAdjDate(candidates[0]?.issueDate || todayIsoDate());
-    setAdjAmountText(
-      candidates[0] ? formatBaniForInput(stringToBani(candidates[0].sumaBani)) : ''
-    );
-    setAdjNote(
-      candidates[0]
-        ? `Factură achitată pe portal (${candidates[0].invoiceNumber}) din acest avans`
-        : ''
-    );
-    setErrorRo(null);
-    setFeedbackRo(null);
-  }
-
-  function computeCheckpointPreview(src: AdvanceSource) {
-    const activeRecons = advanceReconciliations.filter(
-      (r) => r.advanceSourceId === src.id && r.status === 'active'
-    );
-    const activeAllocs = advanceAllocations.filter(
-      (a) => a.advanceSourceId === src.id && a.status === 'active'
-    );
-    const parsedBal = parseNonNegativeRonInputToBani(cpBalanceText);
-    if (!cpBalanceText.trim()) {
-      return { error: 'Introdu soldul confirmat cu contabilitatea (0,00 sau mai mare).', parsedBal: null, projected: null, diffVsPrior: null };
-    }
-    if (parsedBal === null || parsedBal < 0n) {
-      return { error: 'Suma trebuie să fie validă (ex: 2.599,65 sau 0,00).', parsedBal: null, projected: null, diffVsPrior: null };
-    }
-    if (cpMode === 'cutoff_date' && !/^\d{4}-\d{2}-\d{2}$/.test(cpDate)) {
-      return { error: 'Alege o dată validă pentru tabelul contabilității.', parsedBal, projected: null, diffVsPrior: null };
-    }
-
-    const prior = computeAdvanceSourceBalance({
-      initialAmountBani: src.initialAmountBani,
-      reconciliations: activeRecons,
-      allocations: activeAllocs
-    });
-    const fakeCp: AdvanceReconciliation = {
-      id: '__preview_cp__',
-      advanceSourceId: src.id,
-      kind: 'checkpoint',
-      cutoffMode: cpMode,
-      effectiveDate: cpMode === 'cutoff_date' ? cpDate : todayIsoDate(),
-      confirmedBalanceBani: baniToString(parsedBal),
-      deltaBani: '0',
-      linkedInvoiceRecordId: null,
-      documentRelPath: null,
-      documentFileName: '',
-      documentSha256: null,
-      documentSizeBytes: null,
-      note: '',
-      status: 'active',
-      createdAt: '9999-12-31T23:59:59.999Z',
-      reversedAt: null
-    };
-    const projected = computeAdvanceSourceBalance({
-      initialAmountBani: src.initialAmountBani,
-      reconciliations: [...activeRecons, fakeCp],
-      allocations: activeAllocs
-    });
-    if (projected.rawRemainingBani < 0n) {
-      return {
-        error: `Soldul confirmat (${formatRon(parsedBal)}) este mai mic decât facturile deja scăzute după ${formatRoDate(fakeCp.effectiveDate)} (${formatRon(projected.postAnchorConsumedBani)}). Verifică data sau anulează o alocare.`,
-        parsedBal,
-        projected,
-        diffVsPrior: projected.rawRemainingBani - prior.rawRemainingBani
-      };
-    }
-    return {
-      error: null,
-      parsedBal,
-      projected,
-      diffVsPrior: projected.rawRemainingBani - prior.rawRemainingBani
-    };
-  }
-
-  async function handlePickDoc(setter: (p: string | null) => void) {
+  async function handlePickDoc(setter: (p: string | null) => void, onPicked?: () => void) {
     if (!onPickAdvanceDocumentFile) return;
     setErrorRo(null);
     try {
       const path = await onPickAdvanceDocumentFile();
-      if (path) setter(path);
+      if (path) {
+        setter(path);
+        onPicked?.();
+      }
     } catch (err) {
       setErrorRo(splitFriendlyError(err, 'Nu am putut selecta fișierul.').messageRo);
-    }
-  }
-
-  async function handleSubmitCheckpoint(src: AdvanceSource) {
-    if (!onRecordCheckpoint) return;
-    const preview = computeCheckpointPreview(src);
-    if (preview.error || preview.parsedBal === null) {
-      setErrorRo(preview.error ?? 'Verifică valorile introduse.');
-      return;
-    }
-    setBusy(true);
-    setErrorRo(null);
-    setFeedbackRo(null);
-    try {
-      const res = await onRecordCheckpoint({
-        advanceSourceId: src.id,
-        cutoffMode: cpMode,
-        effectiveDate: cpMode === 'cutoff_date' ? cpDate : todayIsoDate(),
-        confirmedBalanceBani: baniToString(preview.parsedBal),
-        sourceDocumentPath: cpDocPath ?? undefined,
-        note: cpNote.trim() || undefined
-      });
-      setCpOpenSourceId(null);
-      setCpDocPath(null);
-      setCpNote('');
-      setFeedbackRo(
-        `Reper contabil salvat (${cpMode === 'cutoff_date' ? formatRoDate(cpDate) : 'sold azi'}). Disponibil acum: ${formatRon(res.source.remainingBani)}.`
-      );
-    } catch (err) {
-      setErrorRo(splitFriendlyError(err, 'Nu am putut salva confirmarea de sold.').messageRo);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleSubmitAdjustment(src: AdvanceSource) {
-    if (!onRecordAdjustment) return;
-    const parsed = parseRonInputToBani(adjAmountText);
-    if (parsed === null || parsed <= 0n) {
-      setErrorRo('Introdu o sumă pozitivă validă (ex: 38,20).');
-      return;
-    }
-    const avail = stringToBani(src.remainingBani);
-    if (parsed > avail) {
-      setErrorRo(`Suma depășește soldul disponibil (${formatRon(avail)}).`);
-      return;
-    }
-    setBusy(true);
-    setErrorRo(null);
-    setFeedbackRo(null);
-    try {
-      const res = await onRecordAdjustment({
-        advanceSourceId: src.id,
-        effectiveDate: adjDate || todayIsoDate(),
-        deltaBani: `-${baniToString(parsed)}`,
-        linkedInvoiceRecordId: adjLinkedInvoiceId || undefined,
-        note: adjNote.trim() || undefined
-      });
-      setAdjOpenSourceId(null);
-      setAdjNote('');
-      setFeedbackRo(
-        `Factură dedusă din avans (−${formatRon(parsed)}). Disponibil acum: ${formatRon(res.source.remainingBani)}.`
-      );
-    } catch (err) {
-      setErrorRo(splitFriendlyError(err, 'Nu am putut înregistra ajustarea.').messageRo);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleUndoReconciliation(reconciliationId: string) {
-    if (!onReverseReconciliation) return;
-    setBusy(true);
-    setErrorRo(null);
-    setFeedbackRo(null);
-    try {
-      const res = await onReverseReconciliation({ reconciliationId });
-      setFeedbackRo(
-        `Înregistrarea a fost anulată. Disponibil acum: ${formatRon(res.source.remainingBani)}.`
-      );
-    } catch (err) {
-      setErrorRo(splitFriendlyError(err, 'Nu am putut anula această înregistrare.').messageRo);
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -931,46 +916,6 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     }
   }
 
-  async function handleSubmitSourceBulkApply(
-    src: AdvanceSource,
-    willCoverInvoices: InvoiceRecord[]
-  ) {
-    if (!onAllocateBatch) return;
-    if (willCoverInvoices.length === 0) {
-      setErrorRo('Selectează cel puțin o factură care poate fi acoperită din soldul disponibil.');
-      return;
-    }
-    setBusy(true);
-    setErrorRo(null);
-    setFeedbackRo(null);
-    try {
-      const res = await onAllocateBatch({
-        advanceSourceId: src.id,
-        items: willCoverInvoices.map((inv) => ({
-          targetInvoiceRecordId: inv.id
-        })),
-        note: bulkNote.trim() || undefined
-      });
-      setBulkOpenSourceId(null);
-      setBulkNote('');
-      setBulkUncheckedIdsBySource((prev) => {
-        const next = { ...prev };
-        delete next[src.id];
-        return next;
-      });
-      const skippedCount = res.skippedInvoiceIds.length;
-      setFeedbackRo(
-        `Aplicat din avans pe ${res.allocations.length} ${res.allocations.length === 1 ? 'factură' : 'facturi'}` +
-          (skippedCount > 0 ? ` (${skippedCount} omise)` : '') +
-          `. Sold rămas: ${formatRon(res.source.remainingBani)}.`
-      );
-    } catch (err) {
-      setErrorRo(splitFriendlyError(err, 'Nu am putut aplica avansul în lot.').messageRo);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleSubmitCreateSource(e: React.FormEvent) {
     e.preventDefault();
     const parsed =
@@ -986,6 +931,25 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
       return;
     }
 
+    const manualProviderName =
+      locationProviderOptions.length === 0
+        ? newSourceCustomProvider.trim()
+        : newSourceProviderChoice === '__custom__'
+          ? newSourceCustomProvider.trim()
+          : newSourceProviderChoice.trim();
+    const effectiveProviderName = anyProvider
+      ? ''
+      : newSourceKind === 'invoice_paid'
+        ? selectedNewSourceInv?.providerName?.trim() ?? ''
+        : manualProviderName;
+
+    if (!anyProvider && !effectiveProviderName) {
+      setErrorRo(
+        'Selectează un furnizor pentru acest avans sau bifează explicit „Valabil pentru orice furnizor”.'
+      );
+      return;
+    }
+
     let initialCheckpoint:
       | {
           cutoffMode: AdvanceCutoffMode;
@@ -998,7 +962,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     if (includeInitialCp) {
       const cpBal = parseNonNegativeRonInputToBani(initCpBalanceText);
       if (cpBal === null || cpBal < 0n) {
-        setErrorRo('Introdu un sold confirmat valid în tabelul contabilității (0,00 sau mai mare).');
+        setErrorRo('Introdu un sold confirmat valid din tabel (0,00 sau mai mare).');
         return;
       }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(initCpDate)) {
@@ -1010,7 +974,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
         effectiveDate: initCpDate,
         confirmedBalanceBani: baniToString(cpBal),
         sourceDocumentPath: initCpDocPath ?? undefined,
-        note: `Confirmare tabel contabilitate (${formatRoDate(initCpDate)})`
+        note: `Sold confirmat la ${formatRoDate(initCpDate)}`
       };
     }
 
@@ -1022,13 +986,8 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
         portalAccountId: scopePortalAccountId,
         consumptionId: scopeConsumptionId,
         locationName,
-        providerName: anyProvider
-          ? ''
-          : newSourceKind === 'invoice_paid'
-            ? selectedNewSourceInv?.providerName ?? ''
-            : mode.kind === 'allocate_batch'
-              ? batchCommonProvider
-              : targetInvoice?.providerName ?? '',
+        providerName: effectiveProviderName,
+        allowAnyProvider: anyProvider,
         sourceKind: newSourceKind,
         sourceInvoiceRecordId:
           newSourceKind === 'invoice_paid' ? selectedNewSourceInv?.id : undefined,
@@ -1045,7 +1004,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
       setSelectedSourceId(created.id);
       if (targetInvoice) {
         const avail = stringToBani(created.remainingBani);
-        const autoAmt = targetNetToPay < avail ? targetNetToPay : avail;
+        const autoAmt = targetMaxAllocatable < avail ? targetMaxAllocatable : avail;
         setAllocAmountText(autoAmt > 0n ? formatBaniForInput(autoAmt) : '');
       }
       setShowCreateForm(false);
@@ -1066,7 +1025,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     setFeedbackRo(null);
     try {
       await onReverseAllocation({ allocationId });
-      setFeedbackRo('Alocarea a fost anulată, iar soldul avansului a fost restabilit.');
+      setFeedbackRo('Alocarea a fost anulată, iar soldul disponibil a fost actualizat.');
     } catch (err) {
       setErrorRo(splitFriendlyError(err, 'Nu am putut anula alocarea din avans.').messageRo);
     } finally {
@@ -1074,36 +1033,32 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
     }
   }
 
-  async function handleArchiveSource(sourceId: string) {
-    setBusy(true);
-    setErrorRo(null);
-    setFeedbackRo(null);
-    try {
-      await onArchiveSource(sourceId);
-      if (cpOpenSourceId === sourceId) setCpOpenSourceId(null);
-      if (adjOpenSourceId === sourceId) setAdjOpenSourceId(null);
-      if (bulkOpenSourceId === sourceId) setBulkOpenSourceId(null);
-      setFeedbackRo('Sursa de avans a fost arhivată.');
-    } catch (err) {
-      setErrorRo(splitFriendlyError(err, 'Nu am putut arhiva sursa de avans.').messageRo);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleUploadAdvanceProofSubmit() {
     if (!uploadTargetInvoice || !onUploadAdvancePortalProof) return;
+    const isCustomChoice = selectedProofChoice === CUSTOM_FILE_CHOICE || !selectedProofChoice;
+    const chosenReconciliationId =
+      !isCustomChoice &&
+      uploadableProofCandidates.some((c) => c.reconciliationId === selectedProofChoice)
+        ? selectedProofChoice
+        : undefined;
+    const chosenFilePath =
+      isCustomChoice && uploadPickedPath && isPortalSafeDocFile(uploadPickedPath)
+        ? uploadPickedPath
+        : undefined;
+
+    if (!chosenReconciliationId && !chosenFilePath) {
+      setErrorRo('Alege mai întâi documentul pe care dorești să îl încarci pe portal.');
+      return;
+    }
+
     setBusy(true);
     setErrorRo(null);
     setFeedbackRo(null);
     try {
       await onUploadAdvancePortalProof({
         invoiceRecordId: uploadTargetInvoice.id,
-        filePath: uploadPickedPath ?? undefined,
-        reconciliationId:
-          !uploadPickedPath && useCheckpointDoc && uploadSourceCheckpoint
-            ? uploadSourceCheckpoint.id
-            : undefined
+        filePath: chosenFilePath,
+        reconciliationId: chosenReconciliationId
       });
       onClose();
     } catch (err) {
@@ -1114,19 +1069,14 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
   }
 
   function renderSourceSelectorList(opts: {
-    preferredProvider: string;
     onSelect: (src: AdvanceSource) => void;
   }) {
     return (
       <div className="col" style={{ gap: 8 }}>
-        {activeSourcesWithBalance.map((src) => {
+        {eligibleSourcesWithBalance.map((src) => {
           const isSelected = src.id === effectiveSourceId;
           const init = stringToBani(src.initialAmountBani);
           const avail = stringToBani(src.remainingBani);
-          const providerMatches =
-            !src.providerName ||
-            !opts.preferredProvider ||
-            src.providerName.trim().toLowerCase() === opts.preferredProvider;
           return (
             <div
               key={src.id}
@@ -1151,16 +1101,14 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                         : 'Credit / avans manual'}
                     </span>
                     {src.providerName ? (
-                      <span className={`pill ${providerMatches ? 'pill-green' : 'pill-neutral'}`}>
-                        {src.providerName}
-                      </span>
+                      <span className="pill pill-green">{src.providerName}</span>
                     ) : (
                       <span className="pill pill-blue">Orice furnizor</span>
                     )}
                   </div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
                     {src.activeCheckpoint
-                      ? `Confirmat la ${formatRoDate(src.activeCheckpoint.effectiveDate)} (${formatRon(src.activeCheckpoint.confirmedBalanceBani ?? src.initialAmountBani)})`
+                      ? `Sold confirmat la ${formatRoDate(src.activeCheckpoint.effectiveDate)}: ${formatRon(src.activeCheckpoint.confirmedBalanceBani ?? src.initialAmountBani)}`
                       : `Valoare inițială: ${formatRon(init)}`}
                   </div>
                 </div>
@@ -1177,6 +1125,42 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             </div>
           );
         })}
+
+        {ineligibleSourcesWithBalance.length > 0 ? (
+          <div className="col" style={{ gap: 6, marginTop: 2 }}>
+            <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+              Neeligibile pentru această factură:
+            </div>
+            {ineligibleSourcesWithBalance.map(({ source: src, reasonRo }) => (
+              <div
+                key={src.id}
+                className="advance-source-card is-ineligible"
+                aria-disabled="true"
+              >
+                <div className="row-between" style={{ gap: 10 }}>
+                  <div style={{ minWidth: 0, textAlign: 'left' }}>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                        {src.sourceKind === 'invoice_paid'
+                          ? `Factura ${src.sourceInvoiceNumber || 'avans'}`
+                          : 'Credit / avans manual'}
+                      </span>
+                      {src.providerName ? (
+                        <span className="pill pill-neutral">{src.providerName}</span>
+                      ) : null}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--amber)', marginTop: 2 }}>
+                      {reasonRo}
+                    </div>
+                  </div>
+                  <div className="num" style={{ fontSize: 12.5, color: 'var(--text-tertiary)' }}>
+                    {formatRon(src.remainingBani)}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -1188,7 +1172,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
           <div
             key={r.invoice.id}
             className="advance-alloc-row"
-            style={{ opacity: r.status === 'skipped' ? 0.6 : 1 }}
+            style={{ opacity: r.status === 'skipped' ? 0.65 : 1 }}
           >
             <div style={{ minWidth: 0, flex: 1 }}>
               <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -1203,14 +1187,20 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             <div style={{ textAlign: 'right', flexShrink: 0 }}>
               {r.status === 'full' ? (
                 <>
-                  <div className="num" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--green)' }}>
+                  <div
+                    className="num"
+                    style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--green)' }}
+                  >
                     −{formatRon(r.allocated)}
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--green)' }}>Acoperită integral</div>
                 </>
               ) : r.status === 'partial' ? (
                 <>
-                  <div className="num" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--accent)' }}>
+                  <div
+                    className="num"
+                    style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--accent)' }}
+                  >
                     −{formatRon(r.allocated)}
                   </div>
                   <div className="num" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
@@ -1225,838 +1215,6 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             </div>
           </div>
         ))}
-      </div>
-    );
-  }
-
-  function renderSourceFisa(src: AdvanceSource, isArchived = false) {
-    const activeRecons = advanceReconciliations.filter(
-      (r) => r.advanceSourceId === src.id && r.status === 'active'
-    );
-    const activeAllocs = advanceAllocations.filter(
-      (a) => a.advanceSourceId === src.id && a.status === 'active'
-    );
-    const computed = computeAdvanceSourceBalance({
-      initialAmountBani: src.initialAmountBani,
-      reconciliations: activeRecons,
-      allocations: activeAllocs
-    });
-    const anchor = computed.activeCheckpoint;
-    const avail = computed.remainingBani;
-    const isExhausted = avail === 0n;
-    const isLow =
-      !isExhausted &&
-      computed.anchorBalanceBani > 0n &&
-      avail * 5n < computed.anchorBalanceBani;
-    const bulkCandidates =
-      !isArchived && onAllocateBatch && avail > 0n ? getCandidatesForSource(src) : [];
-    const paidLinkCandidates =
-      !isArchived && onRecordAdjustment && avail > 0n ? getPaidLinkCandidatesForSource(src) : [];
-    const isCpOpen = cpOpenSourceId === src.id;
-    const isAdjOpen = adjOpenSourceId === src.id;
-    const isBulkOpen = bulkOpenSourceId === src.id;
-    const cpPreview = isCpOpen ? computeCheckpointPreview(src) : null;
-    const uncheckedSet = new Set(bulkUncheckedIdsBySource[src.id] ?? []);
-    const bulkPreview =
-      isBulkOpen && bulkCandidates.length > 0
-        ? buildSequentialPreview(
-            bulkCandidates,
-            src,
-            locationObj?.rule,
-            activeAllocsBySourceId.get(src.id) ?? new Set<string>(),
-            uncheckedSet
-          )
-        : null;
-
-    // Unified chronological timeline (newest first)
-    const timeline: TimelineEntry[] = [];
-    for (const r of activeRecons) {
-      if (r.kind === 'checkpoint') {
-        timeline.push({
-          kind: 'checkpoint',
-          sortKey: `${r.effectiveDate}|2|${r.createdAt}`,
-          recon: r
-        });
-      } else if (isAdjustmentPostAnchor(r, anchor) || !anchor) {
-        timeline.push({
-          kind: 'adjustment',
-          sortKey: `${r.effectiveDate}|1|${r.createdAt}`,
-          recon: r
-        });
-      } else {
-        timeline.push({
-          kind: 'adjustment',
-          sortKey: `${r.effectiveDate}|0|${r.createdAt}`,
-          recon: r
-        });
-      }
-    }
-    for (const a of activeAllocs) {
-      const included = isAllocationIncludedInAnchor(a, anchor);
-      timeline.push({
-        kind: 'allocation',
-        sortKey: `${a.targetIssueDate || a.createdAt.slice(0, 10)}|1|${a.createdAt}`,
-        alloc: a,
-        included
-      });
-    }
-    timeline.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
-
-    const anchorLabel = anchor
-      ? anchor.cutoffMode === 'cutoff_date'
-        ? `reper ${formatRoDate(anchor.effectiveDate)}`
-        : 'sold confirmat azi'
-      : 'valoare inițială';
-
-    return (
-      <div key={src.id} className="advance-fisa-card">
-        {/* Block 1: Immutable original source */}
-        <div className="advance-fisa-source">
-          <div style={{ minWidth: 0 }}>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <strong style={{ fontSize: 13.5 }}>
-                {src.sourceKind === 'invoice_paid'
-                  ? `Factura ${src.sourceInvoiceNumber || 'avans'}`
-                  : 'Avans inițial (tabel / credit)'}
-              </strong>
-              {src.sourceIssueDate ? (
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  · <span className="num">{formatRoDate(src.sourceIssueDate)}</span>
-                </span>
-              ) : null}
-              {src.providerName ? (
-                <span className="pill pill-neutral">{src.providerName}</span>
-              ) : (
-                <span className="pill pill-blue">Orice furnizor</span>
-              )}
-              {isArchived ? <span className="pill pill-neutral">Arhivat</span> : null}
-            </div>
-            <div
-              className="num"
-              style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}
-            >
-              Valoare inițială: <strong style={{ color: 'var(--text-primary)' }}>{formatRon(src.initialAmountBani)}</strong>
-              {src.note ? ` · ${src.note}` : ''}
-            </div>
-          </div>
-          {!isArchived ? (
-            <button
-              type="button"
-              className="icon-btn"
-              title="Arhivează sursa de avans"
-              aria-label="Arhivează sursa de avans"
-              disabled={busy}
-              onClick={() => void handleArchiveSource(src.id)}
-            >
-              <Archive size={14} />
-            </button>
-          ) : null}
-        </div>
-
-        {/* Block 2: Hero balance & active accounting checkpoint */}
-        <div className="advance-fisa-hero">
-          <div className="row-between" style={{ gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' }}>
-            <div>
-              <div className={`advance-fisa-balance num ${isExhausted ? 'is-exhausted' : ''}`}>
-                {formatRon(avail)}
-              </div>
-              <div className="row" style={{ gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Disponibil acum
-                </span>
-                {isExhausted ? (
-                  <span className="pill pill-neutral">Avans epuizat</span>
-                ) : isLow ? (
-                  <span className="pill pill-amber">Aproape epuizat</span>
-                ) : null}
-              </div>
-            </div>
-
-            {anchor ? (
-              <div className="col" style={{ alignItems: 'flex-end', gap: 5 }}>
-                <span className="pill pill-blue">
-                  <ShieldCheck size={12} />
-                  Confirmat la {formatRoDate(anchor.effectiveDate)} ({formatRon(anchor.confirmedBalanceBani ?? '0')})
-                </span>
-                {anchor.documentRelPath && onOpenAdvanceDocument ? (
-                  <button
-                    type="button"
-                    className="advance-doc-chip"
-                    onClick={() => void onOpenAdvanceDocument(anchor.id)}
-                    title="Deschide tabelul contabilității"
-                  >
-                    {isSpreadsheetFile(anchor.documentFileName) ? (
-                      <FileSpreadsheet size={12} />
-                    ) : (
-                      <Paperclip size={12} />
-                    )}
-                    <span className="advance-doc-chip-text">
-                      {anchor.documentFileName || 'Tabel atașat'}
-                    </span>
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="advance-fisa-equation num">
-            <strong>{formatRon(computed.anchorBalanceBani)}</strong> ({anchorLabel})
-            {computed.postAnchorConsumedBani > 0n ? (
-              <>
-                {' '}
-                − <strong>{formatRon(computed.postAnchorConsumedBani)}</strong> (
-                {computed.postAnchorCount}{' '}
-                {computed.postAnchorCount === 1 ? 'factură' : 'facturi'})
-              </>
-            ) : null}
-            {computed.postAnchorAdjustmentsBani !== 0n ? (
-              <>
-                {' '}
-                {computed.postAnchorAdjustmentsBani > 0n ? '+' : '−'}{' '}
-                <strong>
-                  {formatRon(
-                    computed.postAnchorAdjustmentsBani > 0n
-                      ? computed.postAnchorAdjustmentsBani
-                      : -computed.postAnchorAdjustmentsBani
-                  )}
-                </strong>{' '}
-                (ajustări)
-              </>
-            ) : null}{' '}
-            = <strong style={{ color: isExhausted ? 'var(--text-secondary)' : 'var(--accent)' }}>{formatRon(avail)}</strong>
-          </div>
-
-          {!isArchived ? (
-            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-              {onRecordCheckpoint ? (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${isCpOpen ? 'btn-primary' : 'btn-secondary'}`}
-                  disabled={busy}
-                  onClick={() => {
-                    if (isCpOpen) setCpOpenSourceId(null);
-                    else openCheckpointPanel(src);
-                  }}
-                >
-                  <ShieldCheck size={13} />
-                  Confirmă sold cu contabilitatea
-                </button>
-              ) : null}
-              {bulkCandidates.length > 0 && onAllocateBatch ? (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={busy}
-                  onClick={() => {
-                    setCpOpenSourceId(null);
-                    setAdjOpenSourceId(null);
-                    if (isBulkOpen) {
-                      setBulkOpenSourceId(null);
-                    } else {
-                      setBulkOpenSourceId(src.id);
-                      setBulkNote('');
-                    }
-                  }}
-                >
-                  <Layers size={13} />
-                  Aplică pe facturi neachitate ({bulkCandidates.length})
-                </button>
-              ) : null}
-              {onRecordAdjustment && paidLinkCandidates.length > 0 ? (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  disabled={busy}
-                  onClick={() => {
-                    if (isAdjOpen) setAdjOpenSourceId(null);
-                    else openAdjustmentPanel(src);
-                  }}
-                >
-                  <Receipt size={13} />
-                  Factură achitată pe portal
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
-        {/* Inline Panel: Confirmă sold cu contabilitatea */}
-        {isCpOpen && cpPreview && onRecordCheckpoint ? (
-          <div className="advance-checkpoint-panel">
-            <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontWeight: 600, fontSize: 13 }}>
-                Confirmă sold cu contabilitatea
-              </span>
-              <div className="segmented" role="group" aria-label="Tip confirmare sold">
-                <button
-                  type="button"
-                  className={`segmented-btn ${cpMode === 'cutoff_date' ? 'active' : ''}`}
-                  style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={() => {
-                    setCpMode('cutoff_date');
-                    setErrorRo(null);
-                  }}
-                >
-                  Din tabelul contabilității (la o dată)
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn ${cpMode === 'as_of_now' ? 'active' : ''}`}
-                  style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={() => {
-                    setCpMode('as_of_now');
-                    setErrorRo(null);
-                  }}
-                >
-                  Sold valabil azi
-                </button>
-              </div>
-            </div>
-
-            <div className={cpMode === 'cutoff_date' ? 'grid-2' : 'col'} style={{ gap: 10 }}>
-              {cpMode === 'cutoff_date' ? (
-                <div className="field">
-                  <label className="field-label">Data tabelului</label>
-                  <input
-                    type="date"
-                    className="input num"
-                    value={cpDate}
-                    onChange={(e) => {
-                      setCpDate(e.target.value);
-                      setErrorRo(null);
-                    }}
-                    disabled={busy}
-                  />
-                </div>
-              ) : null}
-              <div className="field">
-                <label className="field-label">
-                  {cpMode === 'cutoff_date'
-                    ? 'Sold confirmat în tabel (RON)'
-                    : 'Sold disponibil azi (RON)'}
-                </label>
-                <input
-                  type="text"
-                  className="input num"
-                  value={cpBalanceText}
-                  onChange={(e) => {
-                    setCpBalanceText(e.target.value);
-                    setErrorRo(null);
-                  }}
-                  placeholder="Ex: 2.599,65"
-                  disabled={busy}
-                />
-              </div>
-            </div>
-
-            <div className="grid-2" style={{ gap: 10 }}>
-              <div className="field">
-                <label className="field-label">Tabelul contabilității (opțional)</label>
-                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  {onPickAdvanceDocumentFile ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={busy}
-                      onClick={() => void handlePickDoc(setCpDocPath)}
-                    >
-                      <Paperclip size={12} />
-                      {cpDocPath ? 'Schimbă fișierul' : 'Atașează PDF / Excel'}
-                    </button>
-                  ) : null}
-                  {cpDocPath ? (
-                    <span className="pill pill-blue" style={{ maxWidth: '100%' }}>
-                      <span
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          maxWidth: 160
-                        }}
-                      >
-                        {getFileBaseName(cpDocPath)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setCpDocPath(null)}
-                        aria-label="Elimină fișierul"
-                        style={{
-                          background: 'transparent',
-                          border: 'none',
-                          padding: 0,
-                          color: 'inherit',
-                          cursor: 'pointer',
-                          display: 'inline-flex'
-                        }}
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-              <div className="field">
-                <label className="field-label">Notă (opțional)</label>
-                <input
-                  type="text"
-                  className="input"
-                  value={cpNote}
-                  onChange={(e) => setCpNote(e.target.value)}
-                  placeholder="Ex: Situație trimisă de contabilitate"
-                  maxLength={240}
-                  disabled={busy}
-                />
-              </div>
-            </div>
-
-            {cpPreview.error ? (
-              <div style={{ fontSize: 12, color: 'var(--red)' }}>{cpPreview.error}</div>
-            ) : cpPreview.projected && cpPreview.parsedBal !== null ? (
-              <div className="advance-preview-box" style={{ padding: '9px 11px' }}>
-                <Info size={14} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
-                <div className="col" style={{ gap: 2, fontSize: 12 }}>
-                  {cpMode === 'cutoff_date' ? (
-                    <>
-                      <div className="num">
-                        Sold tabel ({formatRoDate(cpDate)}):{' '}
-                        <strong>{formatRon(cpPreview.parsedBal)}</strong>
-                        {cpPreview.projected.postAnchorConsumedBani > 0n ? (
-                          <>
-                            {' '}
-                            − Scăzute după {formatRoDate(cpDate)} ({cpPreview.projected.postAnchorCount}):{' '}
-                            <strong>{formatRon(cpPreview.projected.postAnchorConsumedBani)}</strong>
-                          </>
-                        ) : null}
-                        {' '}
-                        = Disponibil azi:{' '}
-                        <strong style={{ color: 'var(--accent)' }}>
-                          {formatRon(cpPreview.projected.remainingBani)}
-                        </strong>
-                      </div>
-                      {cpPreview.projected.includedInAnchorCount > 0 ? (
-                        <div style={{ color: 'var(--text-secondary)' }}>
-                          {cpPreview.projected.includedInAnchorCount}{' '}
-                          {cpPreview.projected.includedInAnchorCount === 1
-                            ? 'factură emisă ≤ '
-                            : 'facturi emise ≤ '}
-                          {formatRoDate(cpDate)}{' '}
-                          {cpPreview.projected.includedInAnchorCount === 1 ? 'este deja' : 'sunt deja'}{' '}
-                          în tabel — nu se scad din nou.
-                        </div>
-                      ) : null}
-                    </>
-                  ) : (
-                    <div className="num">
-                      Disponibil azi devine{' '}
-                      <strong style={{ color: 'var(--accent)' }}>
-                        {formatRon(cpPreview.parsedBal)}
-                      </strong>
-                      {cpPreview.diffVsPrior !== null && cpPreview.diffVsPrior !== 0n ? (
-                        <>
-                          {' '}
-                          (diferență: {cpPreview.diffVsPrior > 0n ? '+' : '−'}
-                          {formatRon(
-                            cpPreview.diffVsPrior > 0n
-                              ? cpPreview.diffVsPrior
-                              : -cpPreview.diffVsPrior
-                          )}
-                          )
-                        </>
-                      ) : null}
-                      . Valoarea inițială ({formatRon(src.initialAmountBani)}) rămâne intactă.
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : null}
-
-            <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={busy}
-                onClick={() => setCpOpenSourceId(null)}
-              >
-                Anulează
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy || Boolean(cpPreview.error) || cpPreview.parsedBal === null}
-                onClick={() => void handleSubmitCheckpoint(src)}
-              >
-                {busy ? 'Se salvează…' : 'Salvează confirmarea'}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Inline Panel: Portal-paid invoice adjustment */}
-        {isAdjOpen && onRecordAdjustment ? (
-          <div className="advance-checkpoint-panel">
-            <div style={{ fontWeight: 600, fontSize: 13 }}>
-              Scade o factură deja achitată pe portal
-            </div>
-            <div className="field">
-              <label className="field-label">Factură achitată (din aceeași locație)</label>
-              <select
-                className="select"
-                value={adjLinkedInvoiceId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setAdjLinkedInvoiceId(nextId);
-                  const found = paidLinkCandidates.find((i) => i.id === nextId);
-                  if (found) {
-                    setAdjDate(found.issueDate || todayIsoDate());
-                    setAdjAmountText(formatBaniForInput(stringToBani(found.sumaBani)));
-                    setAdjNote(`Factură achitată pe portal (${found.invoiceNumber}) din acest avans`);
-                  }
-                }}
-                disabled={busy}
-              >
-                {paidLinkCandidates.map((inv) => (
-                  <option key={inv.id} value={inv.id}>
-                    {inv.providerName} · Nr. {inv.invoiceNumber} · {formatRon(inv.sumaBani)} (
-                    {formatRoDate(inv.issueDate)})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="grid-2" style={{ gap: 10 }}>
-              <div className="field">
-                <label className="field-label">Sumă scăzută (RON)</label>
-                <input
-                  type="text"
-                  className="input num"
-                  value={adjAmountText}
-                  onChange={(e) => setAdjAmountText(e.target.value)}
-                  disabled={busy}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">Data facturii</label>
-                <input
-                  type="date"
-                  className="input num"
-                  value={adjDate}
-                  onChange={(e) => setAdjDate(e.target.value)}
-                  disabled={busy}
-                />
-              </div>
-            </div>
-            <input
-              type="text"
-              className="input"
-              value={adjNote}
-              onChange={(e) => setAdjNote(e.target.value)}
-              placeholder="Notă opțională"
-              maxLength={240}
-              disabled={busy}
-            />
-            <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={busy}
-                onClick={() => setAdjOpenSourceId(null)}
-              >
-                Anulează
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy}
-                onClick={() => void handleSubmitAdjustment(src)}
-              >
-                {busy ? 'Se salvează…' : 'Scade din avans'}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Inline Panel: Manual Bulk Apply */}
-        {bulkPreview && onAllocateBatch ? (
-          <div className="advance-checkpoint-panel">
-            <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-                Selectează facturile de acoperit (cele mai vechi primele)
-              </span>
-              <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
-                Control 100% manual
-              </span>
-            </div>
-
-            <div className="advance-alloc-list" style={{ maxHeight: 220, overflowY: 'auto' }}>
-              {bulkPreview.rows.map((r) => {
-                const checked = !uncheckedSet.has(r.invoice.id);
-                return (
-                  <label
-                    key={r.invoice.id}
-                    className="advance-alloc-row"
-                    style={{ cursor: 'pointer', opacity: checked ? 1 : 0.6 }}
-                  >
-                    <div className="row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
-                      <input
-                        type="checkbox"
-                        className="checkbox"
-                        checked={checked}
-                        disabled={busy}
-                        onChange={(e) => {
-                          const isNowChecked = e.target.checked;
-                          setBulkUncheckedIdsBySource((prev) => {
-                            const current = new Set(prev[src.id] ?? []);
-                            if (isNowChecked) current.delete(r.invoice.id);
-                            else current.add(r.invoice.id);
-                            return { ...prev, [src.id]: Array.from(current) };
-                          });
-                        }}
-                      />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 500 }}>
-                          {!src.providerName ? `${r.invoice.providerName} · ` : ''}
-                          Nr. <span className="num">{r.invoice.invoiceNumber}</span>
-                        </div>
-                        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          <span className="num">{formatRoDate(r.invoice.issueDate)}</span> · Net:{' '}
-                          <span className="num">{formatRon(r.netToPay)}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                      {r.status === 'full' ? (
-                        <div className="num" style={{ fontSize: 12, fontWeight: 600, color: 'var(--green)' }}>
-                          −{formatRon(r.allocated)} (integral)
-                        </div>
-                      ) : r.status === 'partial' ? (
-                        <div className="num" style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
-                          −{formatRon(r.allocated)} (rest {formatRon(r.bankDiff)})
-                        </div>
-                      ) : r.status === 'uncovered' ? (
-                        <span className="pill pill-neutral">Sold epuizat</span>
-                      ) : (
-                        <span className="pill pill-neutral">Omisă</span>
-                      )}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-
-            <div className="advance-preview-box" style={{ padding: '8px 10px' }}>
-              <Info size={14} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
-              <div className="col" style={{ gap: 2, fontSize: 12 }}>
-                <div>
-                  Total de acoperit:{' '}
-                  <strong className="num">{formatRon(bulkPreview.totalAllocated)}</strong> ·{' '}
-                  {bulkPreview.fullCount} integral
-                  {bulkPreview.partialCount > 0 ? `, ${bulkPreview.partialCount} parțial` : ''}
-                </div>
-                <div style={{ color: 'var(--text-secondary)' }}>
-                  Sold rămas după aplicare:{' '}
-                  <strong className="num">{formatRon(bulkPreview.remainingAfter)}</strong>
-                </div>
-              </div>
-            </div>
-
-            <input
-              type="text"
-              className="input"
-              value={bulkNote}
-              onChange={(e) => setBulkNote(e.target.value)}
-              placeholder="Notă opțională pentru acest lot"
-              maxLength={240}
-              disabled={busy}
-            />
-
-            <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={busy}
-                onClick={() => setBulkOpenSourceId(null)}
-              >
-                Anulează
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy || bulkPreview.willCoverInvoices.length === 0}
-                onClick={() =>
-                  void handleSubmitSourceBulkApply(src, bulkPreview.willCoverInvoices)
-                }
-              >
-                {busy ? 'Se aplică…' : 'Aplică din avans'}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Block 3: Unified chronological timeline */}
-        <div className="advance-fisa-timeline">
-          <div className="field-label" style={{ marginBottom: 2 }}>
-            Istoric cronologic ({timeline.length})
-          </div>
-          {timeline.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
-              Nicio confirmare sau factură scăzută încă din acest avans.
-            </div>
-          ) : (
-            timeline.map((entry) => {
-              if (entry.kind === 'checkpoint') {
-                const r = entry.recon;
-                const isActiveAnchor = anchor?.id === r.id;
-                return (
-                  <div key={r.id} className="advance-timeline-row is-checkpoint">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                        <ShieldCheck size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
-                        <strong style={{ fontSize: 12.5 }}>
-                          {r.cutoffMode === 'cutoff_date'
-                            ? `Reper contabil la ${formatRoDate(r.effectiveDate)}`
-                            : `Sold confirmat azi (${formatRoDate(r.effectiveDate)})`}
-                        </strong>
-                        {isActiveAnchor ? (
-                          <span className="pill pill-blue" style={{ padding: '1px 6px' }}>
-                            Activ
-                          </span>
-                        ) : null}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-                        Sold confirmat:{' '}
-                        <strong className="num" style={{ color: 'var(--text-primary)' }}>
-                          {formatRon(r.confirmedBalanceBani ?? '0')}
-                        </strong>
-                        {r.note ? ` · ${r.note}` : ''}
-                      </div>
-                      {r.documentRelPath && onOpenAdvanceDocument ? (
-                        <div style={{ marginTop: 5 }}>
-                          <button
-                            type="button"
-                            className="advance-doc-chip"
-                            onClick={() => void onOpenAdvanceDocument(r.id)}
-                          >
-                            {isSpreadsheetFile(r.documentFileName) ? (
-                              <FileSpreadsheet size={11} />
-                            ) : (
-                              <Paperclip size={11} />
-                            )}
-                            <span className="advance-doc-chip-text">
-                              {r.documentFileName || 'Tabel atașat'}
-                            </span>
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                    {!isArchived && onReverseReconciliation ? (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={busy}
-                        onClick={() => void handleUndoReconciliation(r.id)}
-                      >
-                        <RotateCcw size={12} />
-                        Anulează
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              }
-
-              if (entry.kind === 'adjustment') {
-                const r = entry.recon;
-                const d = stringToBani(r.deltaBani);
-                const linkedInv = r.linkedInvoiceRecordId
-                  ? invoiceById.get(r.linkedInvoiceRecordId)
-                  : null;
-                return (
-                  <div key={r.id} className="advance-timeline-row is-adjustment">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                        <Receipt size={13} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
-                        <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-                          {linkedInv
-                            ? `Factură achitată pe portal · Nr. ${linkedInv.invoiceNumber}`
-                            : 'Ajustare manuală'}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-                        <span className="num" style={{ fontWeight: 600 }}>
-                          {d > 0n ? `+${formatRon(d)}` : `−${formatRon(-d)}`}
-                        </span>{' '}
-                        · <span className="num">{formatRoDate(r.effectiveDate)}</span>
-                        {r.note ? ` · ${r.note}` : ''}
-                      </div>
-                    </div>
-                    {!isArchived && onReverseReconciliation ? (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={busy}
-                        onClick={() => void handleUndoReconciliation(r.id)}
-                      >
-                        <RotateCcw size={12} />
-                        Anulează
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              }
-
-              const alloc = entry.alloc;
-              const invObj = invoiceById.get(alloc.targetInvoiceRecordId);
-              const lockedByTransfer = Boolean(invObj?.activeTransferId);
-              return (
-                <div
-                  key={alloc.id}
-                  className={`advance-timeline-row ${entry.included ? 'is-included' : ''}`}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-                        {alloc.targetProviderName} · Nr.{' '}
-                        <span className="num">{alloc.targetInvoiceNumber}</span>
-                      </span>
-                      {entry.included && anchor ? (
-                        <span className="pill pill-neutral" style={{ padding: '1px 6px' }}>
-                          Inclusă în reperul {formatRoDate(anchor.effectiveDate)}
-                        </span>
-                      ) : null}
-                      {alloc.portalVerifiedAt ? (
-                        <span className="pill pill-green" style={{ padding: '1px 6px' }}>
-                          <FileCheck2 size={11} />
-                          Pe portal
-                        </span>
-                      ) : null}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-                      <span className="num" style={{ fontWeight: 600 }}>
-                        −{formatRon(alloc.allocatedBani)}
-                      </span>{' '}
-                      · <span className="num">{formatRoDate(alloc.targetIssueDate)}</span>
-                      {alloc.note ? ` · ${alloc.note}` : ''}
-                    </div>
-                  </div>
-                  {!isArchived ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={busy || lockedByTransfer}
-                      title={
-                        lockedByTransfer
-                          ? 'Transfer activ sau confirmat pe această factură — anularea este blocată.'
-                          : 'Anulează alocarea'
-                      }
-                      onClick={() => void handleUndoAllocation(alloc.id)}
-                    >
-                      <RotateCcw size={12} />
-                      Anulează
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })
-          )}
-        </div>
       </div>
     );
   }
@@ -2086,22 +1244,43 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
 
   const batchWillCoverCount = batchPreview?.willCoverInvoices.length ?? 0;
 
-  const checkpointDocIsExcel = Boolean(
-    uploadSourceCheckpoint?.documentFileName &&
-      isSpreadsheetFile(uploadSourceCheckpoint.documentFileName)
-  );
-  const checkpointDocPortalOk = Boolean(
-    uploadSourceCheckpoint?.documentFileName &&
-      isPortalSafeDocFile(uploadSourceCheckpoint.documentFileName) &&
-      (uploadSourceCheckpoint.documentSizeBytes ?? 0) <= 4_194_304
-  );
   const pickedPortalFileOk = Boolean(uploadPickedPath && isPortalSafeDocFile(uploadPickedPath));
   const pickedIsExcel = Boolean(uploadPickedPath && isSpreadsheetFile(uploadPickedPath));
+  const selectedCandidateIsValid = Boolean(
+    selectedProofChoice &&
+      selectedProofChoice !== CUSTOM_FILE_CHOICE &&
+      uploadableProofCandidates.some((c) => c.reconciliationId === selectedProofChoice)
+  );
   const canSubmitUploadAdvanceProof = Boolean(
     onUploadAdvancePortalProof &&
-      ((uploadPickedPath && pickedPortalFileOk) ||
-        (!uploadPickedPath && useCheckpointDoc && checkpointDocPortalOk))
+      (selectedCandidateIsValid ||
+        ((selectedProofChoice === CUSTOM_FILE_CHOICE || !selectedProofChoice) &&
+          pickedPortalFileOk))
   );
+
+  const sharedFisaCallbacks = {
+    locationRule: locationObj?.rule,
+    invoices,
+    advanceAllocations,
+    advanceReconciliations,
+    busy,
+    onAllocateBatch,
+    onRecordCheckpoint,
+    onRecordAdjustment,
+    onReverseAllocation,
+    onReverseReconciliation,
+    onArchiveSource,
+    onPickAdvanceDocumentFile,
+    onOpenAdvanceDocument,
+    onVerifyAdvancePortalProof,
+    onFeedback: (msg: string) => {
+      setErrorRo(null);
+      setFeedbackRo(msg || null);
+    },
+    onError: (msg: string) => {
+      setErrorRo(msg || null);
+    }
+  };
 
   return (
     <div
@@ -2126,7 +1305,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                 {totalLocationAvailableBani > 0n ? (
                   <>
                     {' '}
-                    · Disponibil acum:{' '}
+                    · Sold disponibil azi:{' '}
                     <strong className="num">{formatRon(totalLocationAvailableBani)}</strong>
                   </>
                 ) : null}
@@ -2163,7 +1342,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             </div>
           ) : null}
 
-          {/* Mode: upload_advance_proof */}
+          {/* Mode: upload_advance_proof — Multi-Document Radio Picker */}
           {mode.kind === 'upload_advance_proof' && uploadTargetInvoice ? (
             <div className="col" style={{ gap: 14 }}>
               <div className="card card-padded advance-target-card">
@@ -2178,7 +1357,10 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    <div className="num" style={{ fontSize: 16, fontWeight: 700, color: 'var(--accent)' }}>
+                    <div
+                      className="num"
+                      style={{ fontSize: 16, fontWeight: 700, color: 'var(--accent)' }}
+                    >
                       {formatRon(uploadTargetInvoice.remainingBani)}
                     </div>
                     <span className="pill pill-blue" style={{ marginTop: 3 }}>
@@ -2188,55 +1370,121 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                 </div>
               </div>
 
-              <div className="card card-padded col" style={{ gap: 11 }}>
+              <div className="card card-padded col" style={{ gap: 12 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                   Document justificativ pentru muntenia.e-utilitati.ro
                 </div>
                 <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                  Nu se efectuează niciun transfer prin BCR George. Portalul va primi documentul
-                  ales (recomandat PDF / imagine, maxim 4 MB) ca dovadă a acoperirii din avans.
+                  Nu se efectuează niciun transfer prin BCR George. Alege documentul justificativ
+                  (PDF sau imagine JPG/PNG, maxim 4 MB) pe care dorești să îl încarci pe portal.
                 </div>
 
-                {uploadSourceCheckpoint && checkpointDocPortalOk && !uploadPickedPath ? (
-                  <label
-                    className="advance-timeline-row is-checkpoint"
-                    style={{ cursor: 'pointer' }}
+                {proofCandidates.length > 0 ? (
+                  <div
+                    className="advance-proof-radio-list"
+                    role="radiogroup"
+                    aria-label="Documente justificative disponibile"
                   >
-                    <div className="row" style={{ gap: 8, minWidth: 0 }}>
-                      <input
-                        type="checkbox"
-                        className="checkbox"
-                        checked={useCheckpointDoc}
-                        onChange={(e) => setUseCheckpointDoc(e.target.checked)}
-                        disabled={busy}
-                      />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          Folosește tabelul atașat la reperul din{' '}
-                          {formatRoDate(uploadSourceCheckpoint.effectiveDate)}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                          {uploadSourceCheckpoint.documentFileName}
-                        </div>
+                    {proofCandidates.length > 1 ? (
+                      <div className="field-label" style={{ marginBottom: 2 }}>
+                        Există mai multe documente — selectează documentul potrivit:
                       </div>
-                    </div>
-                  </label>
-                ) : null}
+                    ) : null}
 
-                {checkpointDocIsExcel && !uploadPickedPath ? (
-                  <div className="callout callout-amber" style={{ padding: '10px 12px' }}>
-                    <AlertTriangle size={15} color="var(--amber)" style={{ flexShrink: 0, marginTop: 1 }} />
-                    <div className="callout-text" style={{ fontSize: 12.5 }}>
-                      Tabelul atașat ({uploadSourceCheckpoint?.documentFileName}) este în format
-                      Excel. Pentru siguranță pe portalul e-utilitati, salvează-l ca PDF și
-                      selectează fișierul PDF mai jos.
-                    </div>
+                    {proofCandidates.map((cand) => {
+                      const isChecked = selectedProofChoice === cand.reconciliationId;
+                      return (
+                        <label
+                          key={cand.reconciliationId}
+                          className={`advance-proof-radio-option ${
+                            isChecked ? 'is-selected' : ''
+                          } ${!cand.isUploadable ? 'is-disabled' : ''}`}
+                          data-reconciliation-id={cand.reconciliationId}
+                        >
+                          <input
+                            type="radio"
+                            name="advance-proof-candidate"
+                            value={cand.reconciliationId}
+                            checked={isChecked}
+                            disabled={busy || !cand.isUploadable}
+                            onChange={() => {
+                              setSelectedProofChoice(cand.reconciliationId);
+                              setErrorRo(null);
+                            }}
+                          />
+                          <div className="advance-proof-radio-body">
+                            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              {isSpreadsheetFile(cand.fileName) ? (
+                                <FileSpreadsheet size={13} color="var(--amber)" style={{ flexShrink: 0 }} />
+                              ) : (
+                                <Paperclip size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
+                              )}
+                              <span className="advance-proof-radio-filename">
+                                {cand.fileName}
+                              </span>
+                            </div>
+                            <div className="advance-proof-radio-meta">
+                              <span>{cand.sourceLabel}</span>
+                              <span>·</span>
+                              <span className="num">{formatRoDate(cand.effectiveDate)}</span>
+                              {cand.note ? (
+                                <>
+                                  <span>·</span>
+                                  <span>{cand.note}</span>
+                                </>
+                              ) : null}
+                            </div>
+                            {!cand.isPortalSafe ? (
+                              <div className="advance-proof-radio-warn">
+                                Format Excel/CSV — exportă ca PDF și încarcă fișierul PDF mai jos.
+                              </div>
+                            ) : cand.isOversized ? (
+                              <div className="advance-proof-radio-warn">
+                                Fișierul depășește limita de 4 MB a portalului — alege o variantă mai mică.
+                              </div>
+                            ) : null}
+                          </div>
+                        </label>
+                      );
+                    })}
+
+                    <label
+                      className={`advance-proof-radio-option ${
+                        selectedProofChoice === CUSTOM_FILE_CHOICE ? 'is-selected' : ''
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="advance-proof-candidate"
+                        value={CUSTOM_FILE_CHOICE}
+                        checked={selectedProofChoice === CUSTOM_FILE_CHOICE}
+                        disabled={busy}
+                        onChange={() => {
+                          setSelectedProofChoice(CUSTOM_FILE_CHOICE);
+                          setErrorRo(null);
+                        }}
+                      />
+                      <div className="advance-proof-radio-body">
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          Alege alt fișier PDF / imagine de pe calculator
+                        </span>
+                        {uploadPickedPath ? (
+                          <div className="advance-proof-radio-meta">
+                            <span>Selectat: {getFileBaseName(uploadPickedPath)}</span>
+                          </div>
+                        ) : null}
+                      </div>
+                    </label>
                   </div>
                 ) : null}
 
                 {pickedIsExcel ? (
                   <div className="callout callout-red" style={{ padding: '10px 12px' }}>
-                    <AlertTriangle size={15} color="var(--red)" style={{ flexShrink: 0, marginTop: 1 }} />
+                    <AlertTriangle
+                      size={15}
+                      color="var(--red)"
+                      style={{ flexShrink: 0, marginTop: 1 }}
+                    />
                     <div className="callout-text" style={{ fontSize: 12.5 }}>
                       Fișierele Excel/CSV pot fi respinse de portal. Te rugăm să alegi varianta
                       exportată ca PDF sau o imagine (JPG/PNG).
@@ -2250,10 +1498,16 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                       type="button"
                       className="btn btn-secondary btn-sm"
                       disabled={busy}
-                      onClick={() => void handlePickDoc(setUploadPickedPath)}
+                      onClick={() =>
+                        void handlePickDoc(setUploadPickedPath, () =>
+                          setSelectedProofChoice(CUSTOM_FILE_CHOICE)
+                        )
+                      }
                     >
                       <FileUp size={13} />
-                      {uploadPickedPath ? 'Schimbă fișierul PDF / imagine…' : 'Alege fișier PDF / imagine…'}
+                      {uploadPickedPath
+                        ? 'Schimbă fișierul PDF / imagine…'
+                        : 'Alege fișier PDF / imagine…'}
                     </button>
                   ) : null}
                   {uploadPickedPath ? (
@@ -2308,10 +1562,30 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
 
               {targetInvoice.advanceOverAllocated ? (
                 <div className="callout callout-amber" style={{ marginTop: 10, padding: '9px 12px' }}>
-                  <AlertTriangle size={15} color="var(--amber)" style={{ flexShrink: 0, marginTop: 1 }} />
+                  <AlertTriangle
+                    size={15}
+                    color="var(--amber)"
+                    style={{ flexShrink: 0, marginTop: 1 }}
+                  />
                   <div className="callout-text" style={{ fontSize: 12 }}>
-                    Portalul raportează acum un rest mai mic decât suma alocată din avans. Anulează
-                    alocarea veche și alocă din nou suma corectă.
+                    Portalul raportează acum un rest mai mic decât suma alocată din avans. Verifică
+                    alocarea existentă sau folosește „Actualizează soldul”.
+                  </div>
+                </div>
+              ) : null}
+
+              {targetInvoice.advanceDoubleCountingConflict ||
+              targetUsage?.hasDoubleCountingConflict ? (
+                <div className="callout callout-amber" style={{ marginTop: 10, padding: '9px 12px' }}>
+                  <AlertTriangle
+                    size={15}
+                    color="var(--amber)"
+                    style={{ flexShrink: 0, marginTop: 1 }}
+                  />
+                  <div className="callout-text" style={{ fontSize: 12 }}>
+                    Această factură apare scăzută de două ori (alocare + consum anterior / acoperire
+                    cumulată peste valoarea facturii). Nu am șters nimic automat — verifică fișa
+                    avansului sau actualizează soldul.
                   </div>
                 </div>
               ) : null}
@@ -2324,6 +1598,11 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                   {targetActiveAllocations.map((alloc) => {
                     const src = sourceById.get(alloc.advanceSourceId);
                     const lockedByTransfer = Boolean(targetInvoice.activeTransferId);
+                    const undoLock = getAllocationUndoLockReason(alloc, targetInvoice);
+                    const isUndoLocked = undoLock.locked || lockedByTransfer;
+                    const lockMsg = undoLock.locked
+                      ? undoLock.messageRo ?? 'Anularea simplă este blocată — folosește „Actualizează soldul”.'
+                      : 'Transfer activ sau confirmat pe această factură — anularea simplă este blocată.';
                     return (
                       <div key={alloc.id} className="advance-alloc-row">
                         <div style={{ minWidth: 0, flex: 1 }}>
@@ -2336,14 +1615,25 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                             <span className="num">{formatRon(alloc.allocatedBani)}</span>
                             {alloc.note ? ` · ${alloc.note}` : ''}
                           </div>
+                          {undoLock.locked ? (
+                            <div className="advance-undo-lock-hint" title={lockMsg}>
+                              <Lock size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+                              <span>{lockMsg}</span>
+                            </div>
+                          ) : null}
                         </div>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          disabled={busy || lockedByTransfer}
+                          disabled={busy || isUndoLocked}
+                          title={isUndoLocked ? lockMsg : 'Anulează alocarea locală'}
+                          data-undo-locked={isUndoLocked ? 'true' : undefined}
+                          data-undo-lock-reason={
+                            undoLock.reasonCode ?? (lockedByTransfer ? 'active_transfer' : undefined)
+                          }
                           onClick={() => void handleUndoAllocation(alloc.id)}
                         >
-                          <RotateCcw size={13} />
+                          {isUndoLocked ? <Lock size={12} /> : <RotateCcw size={13} />}
                           Anulează
                         </button>
                       </div>
@@ -2354,33 +1644,55 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             </div>
           ) : null}
 
-          {/* Empty-balance fallback */}
+          {/* Empty-eligible-balance fallback */}
           {!showCreateForm &&
           ((mode.kind === 'allocate' && targetInvoice && targetNetToPay > 0n) ||
             mode.kind === 'allocate_batch') &&
-          activeSourcesWithBalance.length === 0 ? (
-            <div className="card empty-state col" style={{ padding: '24px 16px', gap: 12, alignItems: 'center' }}>
-              <p className="empty-desc" style={{ margin: 0 }}>
-                Nu există momentan surse de avans cu sold disponibil pozitiv pentru această locație.
-              </p>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  setErrorRo(null);
-                  setShowCreateForm(true);
-                }}
+          eligibleSourcesWithBalance.length === 0 ? (
+            <div className="col" style={{ gap: 10 }}>
+              <div
+                className="card empty-state col"
+                style={{ padding: '22px 16px', gap: 10, alignItems: 'center' }}
               >
-                <Plus size={13} />
-                Adaugă avans nou
-              </button>
+                <p className="empty-desc" style={{ margin: 0 }}>
+                  {ineligibleSourcesWithBalance.length > 0
+                    ? `Nu există un avans disponibil compatibil cu furnizorul ${
+                        mode.kind === 'allocate' && targetInvoice
+                          ? `„${targetInvoice.providerName}”`
+                          : 'facturilor selectate'
+                      }. Avansurile de la alți furnizori nu pot fi folosite încrucișat.`
+                    : 'Nu există momentan surse de avans cu sold disponibil pozitiv pentru această biserică.'}
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    setErrorRo(null);
+                    setShowCreateForm(true);
+                  }}
+                >
+                  <Plus size={13} />
+                  Adaugă avans nou
+                </button>
+              </div>
+              {ineligibleSourcesWithBalance.length > 0
+                ? renderSourceSelectorList({ onSelect: () => undefined })
+                : null}
             </div>
           ) : null}
 
           {/* Mode: single allocate form */}
-          {targetInvoice && !showCreateForm && activeSourcesWithBalance.length > 0 && targetNetToPay > 0n ? (
-            <form id="advance-alloc-form" onSubmit={handleSubmitAllocate} className="col" style={{ gap: 13 }}>
+          {targetInvoice &&
+          !showCreateForm &&
+          eligibleSourcesWithBalance.length > 0 &&
+          targetNetToPay > 0n ? (
+            <form
+              id="advance-alloc-form"
+              onSubmit={handleSubmitAllocate}
+              className="col"
+              style={{ gap: 13 }}
+            >
               <div className="field">
                 <div className="row-between">
                   <label className="field-label">Alege sursa de avans disponibil</label>
@@ -2394,11 +1706,10 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                   </button>
                 </div>
                 {renderSourceSelectorList({
-                  preferredProvider: targetInvoice.providerName.trim().toLowerCase(),
                   onSelect: (src) => {
                     setSelectedSourceId(src.id);
                     const avail = stringToBani(src.remainingBani);
-                    const autoAmt = targetNetToPay < avail ? targetNetToPay : avail;
+                    const autoAmt = targetMaxAllocatable < avail ? targetMaxAllocatable : avail;
                     setAllocAmountText(formatBaniForInput(autoAmt));
                     setErrorRo(null);
                   }
@@ -2461,11 +1772,11 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                     <div style={{ color: 'var(--text-secondary)' }}>
                       {targetIncludedInAnchor && selectedSource?.activeCheckpoint ? (
                         <>
-                          Factura este emisă înainte de reperul contabil (
+                          Factura este emisă până la data soldului confirmat (
                           <span className="num">
                             {formatRoDate(selectedSource.activeCheckpoint.effectiveDate)}
                           </span>
-                          ) — nu se scade din nou din soldul disponibil (
+                          ) — nu se scade din nou din soldul disponibil azi (
                           <strong className="num">
                             {formatRon(remainingAfterPreview.sourceAvailAfter)}
                           </strong>
@@ -2473,7 +1784,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                         </>
                       ) : (
                         <>
-                          Sold avans rămas după alocare:{' '}
+                          Sold disponibil azi după alocare:{' '}
                           <strong className="num">
                             {formatRon(remainingAfterPreview.sourceAvailAfter)}
                           </strong>
@@ -2487,13 +1798,20 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
           ) : null}
 
           {/* Mode: allocate_batch form */}
-          {mode.kind === 'allocate_batch' && !showCreateForm && activeSourcesWithBalance.length > 0 ? (
+          {mode.kind === 'allocate_batch' &&
+          !showCreateForm &&
+          eligibleSourcesWithBalance.length > 0 ? (
             batchInvoices.length === 0 ? (
               <div className="card empty-state" style={{ padding: '24px 16px' }}>
                 <p className="empty-desc">Nu există facturi selectate pentru alocarea în lot.</p>
               </div>
             ) : (
-              <form id="advance-batch-form" onSubmit={handleSubmitAllocateBatch} className="col" style={{ gap: 13 }}>
+              <form
+                id="advance-batch-form"
+                onSubmit={handleSubmitAllocateBatch}
+                className="col"
+                style={{ gap: 13 }}
+              >
                 <div className="field">
                   <div className="row-between">
                     <label className="field-label">Alege sursa de avans disponibil</label>
@@ -2507,9 +1825,6 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                     </button>
                   </div>
                   {renderSourceSelectorList({
-                    preferredProvider: (batchCommonProvider || batchInvoices[0]?.providerName || '')
-                      .trim()
-                      .toLowerCase(),
                     onSelect: (src) => {
                       setSelectedSourceId(src.id);
                       setErrorRo(null);
@@ -2549,7 +1864,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                             : ''}
                         </div>
                         <div style={{ color: 'var(--text-secondary)' }}>
-                          Sold rămas după aplicare:{' '}
+                          Sold disponibil după aplicare:{' '}
                           <strong className="num">
                             {formatRon(batchPreview.remainingAfter)}
                           </strong>
@@ -2585,7 +1900,12 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
 
           {/* Mode: create_source or inline add source */}
           {showCreateForm && mode.kind !== 'upload_advance_proof' ? (
-            <form id="advance-create-form" onSubmit={handleSubmitCreateSource} className="card card-padded col" style={{ gap: 12 }}>
+            <form
+              id="advance-create-form"
+              onSubmit={handleSubmitCreateSource}
+              className="card card-padded col"
+              style={{ gap: 12 }}
+            >
               <div className="row-between">
                 <div className="row" style={{ gap: 7 }}>
                   <Coins size={16} color="var(--accent)" />
@@ -2595,7 +1915,8 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                       : 'Adaugă o sursă nouă de avans'}
                   </span>
                 </div>
-                {mode.kind !== 'create_source' && activeSourcesWithBalance.length > 0 ? (
+                {mode.kind !== 'create_source' &&
+                (eligibleSourcesWithBalance.length > 0 || mode.kind === 'manage_location') ? (
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
@@ -2664,7 +1985,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                   <div className="onboard-loc-note-inline">
                     <Info size={14} color="var(--accent)" style={{ flexShrink: 0, marginTop: 1 }} />
                     <span>
-                      Nu există încă facturi achitate disponibile la această locație. Poți adăuga un
+                      Nu există încă facturi achitate disponibile la această biserică. Poți adăuga un
                       credit manual.
                     </span>
                   </div>
@@ -2716,7 +2037,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                 >
                   <summary>
                     <Calendar size={13} color="var(--accent)" />
-                    <span>Ai deja un tabel confirmat de la contabilitate? (opțional)</span>
+                    <span>Ai deja un sold confirmat din tabelul contabilității? (opțional)</span>
                     <ChevronDown size={13} style={{ marginLeft: 'auto' }} />
                   </summary>
                   <div className="col" style={{ gap: 10, marginTop: 10 }}>
@@ -2732,7 +2053,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                         />
                       </div>
                       <div className="field">
-                        <label className="field-label">Sold confirmat în tabel (RON)</label>
+                        <label className="field-label">Sold din tabel (RON)</label>
                         <input
                           type="text"
                           className="input num"
@@ -2763,6 +2084,65 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                 </details>
               ) : null}
 
+              {newSourceKind === 'manual_credit' && !anyProvider ? (
+                <div className="field">
+                  <label className="field-label" htmlFor="advance-manual-provider">
+                    Furnizor (obligatoriu)
+                  </label>
+                  {locationProviderOptions.length > 0 ? (
+                    <>
+                      <select
+                        id="advance-manual-provider"
+                        className="select"
+                        value={newSourceProviderChoice}
+                        onChange={(e) => {
+                          setNewSourceProviderChoice(e.target.value);
+                          setErrorRo(null);
+                        }}
+                        required
+                      >
+                        <option value="">Alege furnizorul…</option>
+                        {locationProviderOptions.map((prov) => (
+                          <option key={prov} value={prov}>
+                            {prov}
+                          </option>
+                        ))}
+                        <option value="__custom__">Alt furnizor (introdu numele)…</option>
+                      </select>
+                      {newSourceProviderChoice === '__custom__' ? (
+                        <input
+                          type="text"
+                          className="input"
+                          value={newSourceCustomProvider}
+                          onChange={(e) => {
+                            setNewSourceCustomProvider(e.target.value);
+                            setErrorRo(null);
+                          }}
+                          placeholder="Ex: ENGIE ROMANIA S.A."
+                          maxLength={160}
+                          required
+                          style={{ marginTop: 6 }}
+                        />
+                      ) : null}
+                    </>
+                  ) : (
+                    <input
+                      id="advance-manual-provider"
+                      type="text"
+                      className="input"
+                      value={newSourceCustomProvider}
+                      onChange={(e) => {
+                        setNewSourceCustomProvider(e.target.value);
+                        setErrorRo(null);
+                      }}
+                      placeholder="Ex: ENGIE ROMANIA S.A."
+                      maxLength={160}
+                      required
+                    />
+                  )}
+                </div>
+              ) : null}
+
               <label className="row" style={{ gap: 8, cursor: 'pointer', fontSize: 12.5 }}>
                 <input
                   type="checkbox"
@@ -2775,12 +2155,14 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
             </form>
           ) : null}
 
-          {/* Mode: manage_location -> Fișa avansului */}
+          {/* Mode: manage_location -> Fișa avansului (clean AdvanceFisaCard + focusSourceId support) */}
           {mode.kind === 'manage_location' ? (
             <div className="col" style={{ gap: 12 }}>
               <div className="row-between">
                 <div className="field-label">
-                  Avansuri active ({activeLocationSources.length})
+                  {focusedActiveSource
+                    ? 'Avans selectat'
+                    : `Avansuri active (${activeLocationSources.length})`}
                 </div>
                 {!showCreateForm ? (
                   <button
@@ -2797,22 +2179,60 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
               {activeLocationSources.length === 0 ? (
                 <div className="card empty-state" style={{ padding: '24px 16px' }}>
                   <p className="empty-desc">
-                    Nu există surse active de avans pentru această locație.
+                    Nu există surse active de avans pentru această biserică.
                   </p>
                 </div>
+              ) : focusedActiveSource ? (
+                <>
+                  <AdvanceFisaCard
+                    key={focusedActiveSource.id}
+                    source={focusedActiveSource}
+                    isFocused
+                    {...sharedFisaCallbacks}
+                  />
+                  {otherActiveSources.length > 0 ? (
+                    <details className="advance-other-sources-details">
+                      <summary>
+                        <Wallet size={13} />
+                        <span>
+                          Alte surse de avans ale acestei biserici ({otherActiveSources.length})
+                        </span>
+                        <ChevronDown size={13} style={{ marginLeft: 'auto' }} />
+                      </summary>
+                      <div className="col" style={{ gap: 10, marginTop: 10 }}>
+                        {otherActiveSources.map((src) => (
+                          <AdvanceFisaCard key={src.id} source={src} {...sharedFisaCallbacks} />
+                        ))}
+                      </div>
+                    </details>
+                  ) : null}
+                </>
               ) : (
-                activeLocationSources.map((src) => renderSourceFisa(src, false))
+                activeLocationSources.map((src) => (
+                  <AdvanceFisaCard key={src.id} source={src} {...sharedFisaCallbacks} />
+                ))
               )}
 
               {archivedLocationSources.length > 0 ? (
-                <details className="advance-archived-details">
+                <details
+                  className="advance-archived-details"
+                  open={Boolean(focusedArchivedSource)}
+                >
                   <summary>
                     <Archive size={13} />
                     <span>Avansuri arhivate ({archivedLocationSources.length})</span>
                     <ChevronDown size={13} style={{ marginLeft: 'auto' }} />
                   </summary>
                   <div className="col" style={{ gap: 10, marginTop: 10 }}>
-                    {archivedLocationSources.map((src) => renderSourceFisa(src, true))}
+                    {archivedLocationSources.map((src) => (
+                      <AdvanceFisaCard
+                        key={src.id}
+                        source={src}
+                        isArchived
+                        isFocused={focusedArchivedSource?.id === src.id}
+                        {...sharedFisaCallbacks}
+                      />
+                    ))}
                   </div>
                 </details>
               ) : null}
@@ -2845,7 +2265,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
               >
                 {busy ? 'Se salvează…' : 'Salvează avansul'}
               </button>
-            ) : mode.kind === 'allocate_batch' && activeSourcesWithBalance.length > 0 ? (
+            ) : mode.kind === 'allocate_batch' && eligibleSourcesWithBalance.length > 0 ? (
               <button
                 type="submit"
                 form="advance-batch-form"
@@ -2856,7 +2276,7 @@ export const AlocaAvansModal: React.FC<AlocaAvansModalProps> = ({
                   ? 'Se aplică…'
                   : `Aplică din avans (${batchWillCoverCount} ${batchWillCoverCount === 1 ? 'factură' : 'facturi'})`}
               </button>
-            ) : targetInvoice && activeSourcesWithBalance.length > 0 && targetNetToPay > 0n ? (
+            ) : targetInvoice && eligibleSourcesWithBalance.length > 0 && targetNetToPay > 0n ? (
               <button
                 type="submit"
                 form="advance-alloc-form"

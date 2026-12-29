@@ -20,6 +20,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  doesAdvanceSourceMatchProvider,
   getInvoiceAdvanceCoveredBani,
   getInvoiceNetToPayBani,
   isInvoiceFullyCoveredByAdvance
@@ -53,6 +54,7 @@ import type {
   PreparedPaymentPreview,
   ProofVerificationMethod,
   UploadAdvancePortalProofResult,
+  VerifyAdvancePortalProofResult,
   WhatsAppMessageKind,
   WhatsAppMode
 } from '../../shared/types';
@@ -640,20 +642,24 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
             portalAccountId: inv.portalAccountId,
             consumptionId: inv.consumptionId
           }) ?? [];
-        const invProvNorm = normalizeMatchText(inv.providerName);
-        const candidates = locSources.filter((s) => {
-          if (s.status !== 'active') return false;
-          if (stringToBani(s.remainingBani) <= 0n) return false;
-          const sProvNorm = normalizeMatchText(s.providerName);
-          return sProvNorm === '' || (invProvNorm !== '' && sProvNorm === invProvNorm);
-        });
+        const matchRank = (reason?: string) =>
+          reason === 'cif_match' ? 0 : reason === 'name_match' ? 1 : 2;
+        const candidates = locSources
+          .filter((s) => s.status === 'active' && stringToBani(s.remainingBani) > 0n)
+          .map((s) => ({
+            source: s,
+            match: doesAdvanceSourceMatchProvider(
+              { providerName: s.providerName, providerCif: s.providerCif },
+              { providerName: inv.providerName, providerCif: inv.cif }
+            )
+          }))
+          .filter((c) => c.match.matches);
         candidates.sort((a, b) => {
-          const aExact = normalizeMatchText(a.providerName) === invProvNorm && invProvNorm !== '' ? 0 : 1;
-          const bExact = normalizeMatchText(b.providerName) === invProvNorm && invProvNorm !== '' ? 0 : 1;
-          if (aExact !== bExact) return aExact - bExact;
-          return a.createdAt.localeCompare(b.createdAt);
+          const rDiff = matchRank(a.match.reason) - matchRank(b.match.reason);
+          if (rDiff !== 0) return rDiff;
+          return a.source.createdAt.localeCompare(b.source.createdAt);
         });
-        const bestMatch = candidates[0];
+        const bestMatch = candidates[0]?.source;
         if (bestMatch) {
           matchingActiveAdvance = {
             sourceId: bestMatch.id,
@@ -2988,6 +2994,14 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         inv.id
       );
 
+      // Persist pending_uncertain BEFORE making the external portal upload call so crashes/timeouts
+      // lock simple local Undo until verified or explicitly reconciled.
+      this.deps.ledger.markAdvanceAllocationsPortalUploadPending?.({
+        targetInvoiceRecordId: inv.id,
+        startedAt: this.now().toISOString(),
+        portalProofRelPath: resolvedRelPath
+      });
+
       const uploadRes = await this.deps.portalAdapter.uploadPaymentProof({
         portalAccount,
         password,
@@ -3042,6 +3056,113 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
     }
   }
 
+  /**
+   * Read-only portal verification for an interrupted (`pending_uncertain`) advance proof upload.
+   * NEVER creates a bank transfer or re-uploads a document automatically.
+   */
+  async verifyAdvancePortalProof(invoiceRecordId: string): Promise<VerifyAdvancePortalProofResult> {
+    this.acquireMutex();
+    try {
+      const inv = this.deps.ledger.getInvoiceByRecordId(invoiceRecordId);
+      if (!inv) {
+        throw new Error('Factura nu a fost găsită.');
+      }
+      const portalAccount = this.deps.ledger.getPortalAccount(inv.portalAccountId);
+      const password = this.deps.vault.getPortalPassword(inv.portalAccountId);
+      if (!portalAccount || !password) {
+        throw new Error('Parola portalului lipsește. Configurați-o în Setări.');
+      }
+
+      const check = await this.deps.portalAdapter.verifyInvoicePaidWithProof(
+        portalAccount,
+        password,
+        inv.consumptionId,
+        inv.invoiceId,
+        inv.issueDate
+      );
+      const verifiedAt = this.now().toISOString();
+      const blobId = check.documentsBlobId?.trim() || null;
+
+      // The portal also returns false/null when the requested invoice row is absent.
+      // Only a positive row match can authorize clearing the pending allocation.
+      if (check.found !== true || (!check.isPaid && blobId)) {
+        const messageRo = check.found !== true
+          ? `Nu am găsit factura ${inv.invoiceNumber} în răspunsul portalului. Actualizează facturile și verifică din nou. Alocarea rămâne blocată.`
+          : `Factura ${inv.invoiceNumber} are o dovadă atașată, dar portalul nu confirmă plata. Verifică factura pe portal. Alocarea rămâne blocată.`;
+        this.audit('advance-portal-verify', 'warn', messageRo, inv.id);
+        return {
+          invoiceRecordId: inv.id,
+          outcome: 'inconclusive',
+          portalBlobId: check.found === true ? blobId : null,
+          verifiedAt,
+          messageRo
+        };
+      }
+
+      if (check.isPaid && blobId) {
+        this.deps.ledger.markAdvanceAllocationsPortalUploaded?.({
+          targetInvoiceRecordId: inv.id,
+          portalBlobId: blobId,
+          verifiedAt,
+          portalProofRelPath: null
+        });
+        this.deps.ledger.markInvoicePaidFromPortalProof?.({
+          portalAccountId: inv.portalAccountId,
+          consumptionId: inv.consumptionId,
+          invoiceId: inv.invoiceId,
+          documentsBlobId: blobId,
+          verifiedAt
+        });
+        this.audit(
+          'advance-portal-verify',
+          'info',
+          `Dovada avansului pentru factura ${inv.invoiceNumber} a fost confirmată pe portal (blob=${blobId}).`,
+          inv.id
+        );
+        return {
+          invoiceRecordId: inv.id,
+          outcome: 'confirmed',
+          portalBlobId: blobId,
+          verifiedAt,
+          messageRo: `Confirmat pe portal: factura ${inv.invoiceNumber} este achitată și are dovada atașată. Avertizarea a fost închisă.`
+        };
+      }
+
+      if (!check.isPaid && !blobId) {
+        const reasonRo = `Verificat pe portal (${verifiedAt}): dovada pentru factura ${inv.invoiceNumber} nu apare încărcată. Starea neconfirmată a fost curățată pentru reîncercare.`;
+        this.deps.ledger.clearAdvanceAllocationsPortalUploadPending?.({
+          targetInvoiceRecordId: inv.id,
+          checkedAt: verifiedAt,
+          reasonRo
+        });
+        this.audit('advance-portal-verify', 'info', reasonRo, inv.id);
+        return {
+          invoiceRecordId: inv.id,
+          outcome: 'not_found_on_portal',
+          portalBlobId: null,
+          verifiedAt,
+          messageRo: `Dovada nu apare pe portal pentru factura ${inv.invoiceNumber}. Poți încărca dovada acum, fără o plată nouă.`
+        };
+      }
+
+      this.audit(
+        'advance-portal-verify',
+        'warn',
+        `Factura ${inv.invoiceNumber} apare achitată pe portal, dar fără dovadă atașată. Starea rămâne pentru verificare.`,
+        inv.id
+      );
+      return {
+        invoiceRecordId: inv.id,
+        outcome: 'paid_without_proof',
+        portalBlobId: null,
+        verifiedAt,
+        messageRo: `Factura ${inv.invoiceNumber} apare achitată pe portal, dar fără dovadă atașată. Verifică documentul direct pe muntenia.e-utilitati.ro.`
+      };
+    } finally {
+      this.releaseMutex();
+    }
+  }
+
   async portalAlreadyPaidCashierOnly(invoiceRecordId: string): Promise<ManualAttachCommitResult> {
     this.acquireMutex();
     try {
@@ -3078,6 +3199,18 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         verifiedAt
       });
 
+      const sumaBani = stringToBani(inv.sumaBani);
+      const advanceCoveredBani = getInvoiceAdvanceCoveredBani(inv);
+      if (advanceCoveredBani > 0n && advanceCoveredBani >= sumaBani) {
+        throw new Error(
+          'Factura este acoperită integral din avans (0,00 RON de plată / de decontat). Nu este necesară înregistrarea unui transfer pentru casier.'
+        );
+      }
+      const effectiveAmountBani =
+        advanceCoveredBani > 0n && sumaBani > advanceCoveredBani
+          ? baniToString(sumaBani - advanceCoveredBani)
+          : inv.sumaBani;
+
       const settings = this.deps.ledger.getSettings();
       const ref = buildPaymentReference(inv.providerName, inv.referintaConferinta, inv.invoiceNumber);
 
@@ -3097,7 +3230,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
           locationName: inv.locationName,
           providerName: inv.providerName,
           issueDate: inv.issueDate,
-          amountBani: inv.sumaBani,
+          amountBani: effectiveAmountBani,
           sourceIban: settings.defaultSourceIban || '',
           destinationIban: inv.destinationIban,
           beneficiaryName: MUNTENIA_CONFERENCE_BENEFICIARY,
@@ -3148,7 +3281,7 @@ export class PaymentOrchestrator implements IPaymentOrchestrator {
         ? buildLocationMessageText(settings, loc, {
             furnizor: inv.providerName,
             nrFactura: inv.invoiceNumber,
-            suma: formatRon(inv.sumaBani),
+            suma: formatRon(transfer.amountBani),
             dataPlata: this.resolveTransferPaymentDate(transfer),
             referinta: ref.reference
           })

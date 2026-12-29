@@ -7,7 +7,9 @@
 import { stringToBani } from './money';
 import type {
   AdvanceAllocation,
+  AdvancePortalUploadState,
   AdvanceReconciliation,
+  AdvanceSource,
   InvoiceRecord
 } from './types';
 
@@ -251,4 +253,377 @@ export function computeAdvanceSourceBalance(input: {
     totalConsumedAllActiveBani,
     includedAllocationIds
   };
+}
+
+// ---------------------------------------------------------------------------
+// Provider Isolation, Double-Deduction Ceiling & External Undo Lock Helpers
+// ---------------------------------------------------------------------------
+
+const ROMANIAN_LEGAL_SUFFIX_TOKENS = new Set([
+  'srl',
+  'sa',
+  'ra',
+  'snc',
+  'pfa',
+  'scs',
+  'sca',
+  'ii',
+  'if'
+]);
+
+/**
+ * Normalizes a Romanian/EU CIF/CUI for deterministic provider matching:
+ * strips whitespace/punctuation, removes leading "RO" prefix and leading zeros on numeric CUI.
+ * Returns `""` when empty or lacking digits (e.g. `"RO"`, `"-"`, `null`).
+ */
+export function normalizeCif(cif: string | null | undefined): string {
+  if (!cif) return '';
+  const cleaned = cif.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!cleaned) return '';
+  const withoutRo = cleaned.startsWith('RO') ? cleaned.slice(2) : cleaned;
+  if (!/\d/.test(withoutRo)) return '';
+  if (/^\d+$/.test(withoutRo)) {
+    return withoutRo.replace(/^0+/, '');
+  }
+  return withoutRo;
+}
+
+/**
+ * Normalizes a utility provider name into a canonical comparison key:
+ * removes diacritics, lowercases, normalizes punctuation and Romanian legal-entity forms
+ * (`S.C.`, `S.R.L.`, `S.A.`, `R.A.`, etc.) without merging distinct provider names.
+ */
+export function normalizeAdvanceProviderKey(name: string | null | undefined): string {
+  if (!name) return '';
+  let text = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  // Collapse dotted Romanian legal abbreviations before stripping general punctuation
+  text = text
+    .replace(/(?<![a-z0-9.])s\s*\.\s*r\s*\.\s*l(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' srl ')
+    .replace(/(?<![a-z0-9.])s\s*\.\s*n\s*\.\s*c(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' snc ')
+    .replace(/(?<![a-z0-9.])p\s*\.\s*f\s*\.\s*a(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' pfa ')
+    .replace(/(?<![a-z0-9.])s\s*\.\s*c\s*\.\s*s(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' scs ')
+    .replace(/(?<![a-z0-9.])s\s*\.\s*c\s*\.\s*a(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' sca ')
+    .replace(/(?<![a-z0-9.])s\s*\.\s*c(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' sc ')
+    .replace(/(?<![a-z0-9.])s\s*\.\s*a(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' sa ')
+    .replace(/(?<![a-z0-9.])r\s*\.\s*a(?:\s*\.(?![a-z0-9])|(?![a-z0-9.]))/g, ' ra ');
+
+  const tokens = text
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (tokens.length === 0) return '';
+
+  while (tokens.length > 1 && tokens[0] === 'sc') {
+    tokens.shift();
+  }
+  while (tokens.length > 1 && ROMANIAN_LEGAL_SUFFIX_TOKENS.has(tokens[tokens.length - 1]!)) {
+    tokens.pop();
+  }
+
+  return tokens.join(' ');
+}
+
+export type AdvanceProviderMatchReason =
+  | 'wildcard'
+  | 'cif_match'
+  | 'name_match'
+  | 'provider_mismatch'
+  | 'ambiguous_target';
+
+export interface AdvanceProviderMatchResult {
+  matches: boolean;
+  reason?: AdvanceProviderMatchReason;
+}
+
+/**
+ * Strictly checks whether an advance source is allowed to cover a target invoice's provider.
+ * - Explicit wildcard ONLY when both `source.providerName` and `source.providerCif` are blank.
+ * - When both sides have a valid normalized CIF, CIF comparison is authoritative (mismatch blocks!).
+ * - Missing/ambiguous target provider on a dedicated source is prudently rejected (`ambiguous_target`).
+ * - Otherwise normalized provider names must match exactly (`name_match`).
+ */
+export function doesAdvanceSourceMatchProvider(
+  source: { providerName?: string | null; providerCif?: string | null },
+  target: { providerName?: string | null; providerCif?: string | null }
+): AdvanceProviderMatchResult {
+  const rawSrcName = (source.providerName ?? '').trim();
+  const rawSrcCif = (source.providerCif ?? '').trim();
+
+  if (!rawSrcName && !rawSrcCif) {
+    return { matches: true, reason: 'wildcard' };
+  }
+
+  const srcCif = normalizeCif(source.providerCif);
+  const tgtCif = normalizeCif(target.providerCif);
+  if (srcCif && tgtCif) {
+    return srcCif === tgtCif
+      ? { matches: true, reason: 'cif_match' }
+      : { matches: false, reason: 'provider_mismatch' };
+  }
+
+  const srcNameKey = normalizeAdvanceProviderKey(source.providerName);
+  const tgtNameKey = normalizeAdvanceProviderKey(target.providerName);
+
+  if (!tgtNameKey) {
+    return { matches: false, reason: 'ambiguous_target' };
+  }
+  if (!srcNameKey) {
+    // Dedicated source specified only via CIF (or non-alphanumeric name) without matching target CIF
+    return { matches: false, reason: 'ambiguous_target' };
+  }
+
+  return srcNameKey === tgtNameKey
+    ? { matches: true, reason: 'name_match' }
+    : { matches: false, reason: 'provider_mismatch' };
+}
+
+export interface ComputeInvoiceAdvanceUsageInput {
+  invoiceRecordId: string;
+  invoiceGrossBani: string | bigint;
+  allocations: ReadonlyArray<
+    Pick<AdvanceAllocation, 'targetInvoiceRecordId' | 'allocatedBani' | 'status'> & {
+      advanceSourceId?: string;
+    }
+  >;
+  reconciliations: ReadonlyArray<
+    Pick<AdvanceReconciliation, 'kind' | 'status' | 'deltaBani' | 'linkedInvoiceRecordId'> & {
+      advanceSourceId?: string;
+    }
+  >;
+}
+
+export interface InvoiceAdvanceUsage {
+  activeAllocatedBani: bigint;
+  linkedAdjustmentBani: bigint;
+  totalCoveredBani: bigint;
+  remainingEligibleBani: bigint;
+  hasDoubleCountingConflict: boolean;
+  sameSourceOverlap: boolean;
+  overAllocatedBani: bigint;
+  activeAllocationCount: number;
+  activeLinkedAdjustmentCount: number;
+}
+
+function toBigIntBani(value: string | bigint | null | undefined): bigint {
+  if (typeof value === 'bigint') return value;
+  return safeBani(value);
+}
+
+/**
+ * Aggregates ALL active advance coverage on an invoice across ALL advance sources:
+ * - Sums active `allocations` targeting `invoiceRecordId`
+ * - Sums negative active `reconciliations` (`kind === 'adjustment'`) linked to `invoiceRecordId`
+ * - Allows legitimate multi-source splits up to `invoiceGrossBani`
+ * - Flags `hasDoubleCountingConflict` if total coverage exceeds `invoiceGrossBani` OR if
+ *   the same advance source has both an active allocation and an active negative linked adjustment.
+ */
+export function computeInvoiceAdvanceUsage(
+  input: ComputeInvoiceAdvanceUsageInput
+): InvoiceAdvanceUsage {
+  const grossRaw = toBigIntBani(input.invoiceGrossBani);
+  const grossCeiling = grossRaw > 0n ? grossRaw : 0n;
+
+  let activeAllocatedBani = 0n;
+  let activeAllocationCount = 0;
+  const allocSourceIds = new Set<string>();
+
+  for (const alloc of input.allocations) {
+    if (alloc.status !== 'active' || alloc.targetInvoiceRecordId !== input.invoiceRecordId) {
+      continue;
+    }
+    const amt = safeBani(alloc.allocatedBani);
+    if (amt <= 0n) continue;
+    activeAllocatedBani += amt;
+    activeAllocationCount += 1;
+    if (alloc.advanceSourceId) {
+      allocSourceIds.add(alloc.advanceSourceId);
+    }
+  }
+
+  let linkedAdjustmentBani = 0n;
+  let activeLinkedAdjustmentCount = 0;
+  let sameSourceOverlap = false;
+
+  for (const recon of input.reconciliations) {
+    if (
+      recon.status !== 'active' ||
+      recon.kind !== 'adjustment' ||
+      recon.linkedInvoiceRecordId !== input.invoiceRecordId
+    ) {
+      continue;
+    }
+    const delta = safeBani(recon.deltaBani);
+    if (delta >= 0n) continue;
+    linkedAdjustmentBani += -delta;
+    activeLinkedAdjustmentCount += 1;
+    if (recon.advanceSourceId && allocSourceIds.has(recon.advanceSourceId)) {
+      sameSourceOverlap = true;
+    }
+  }
+
+  const totalCoveredBani = activeAllocatedBani + linkedAdjustmentBani;
+  const remainingEligibleBani =
+    grossCeiling > totalCoveredBani ? grossCeiling - totalCoveredBani : 0n;
+  const overAllocatedBani =
+    totalCoveredBani > grossCeiling ? totalCoveredBani - grossCeiling : 0n;
+  const hasDoubleCountingConflict = overAllocatedBani > 0n || sameSourceOverlap;
+
+  return {
+    activeAllocatedBani,
+    linkedAdjustmentBani,
+    totalCoveredBani,
+    remainingEligibleBani,
+    hasDoubleCountingConflict,
+    sameSourceOverlap,
+    overAllocatedBani,
+    activeAllocationCount,
+    activeLinkedAdjustmentCount
+  };
+}
+
+export type AllocationUndoLockReasonCode =
+  | 'portal_confirmed'
+  | 'portal_upload_uncertain'
+  | 'portal_paid';
+
+export interface AllocationUndoLockResult {
+  locked: boolean;
+  reasonCode?: AllocationUndoLockReasonCode;
+  messageRo?: string;
+}
+
+export interface AllocationUndoPortalInfo {
+  includedInAnchor?: boolean;
+  portalUploadState?: AdvancePortalUploadState | null;
+  portalBlobId?: string | null;
+  portalVerifiedAt?: string | null;
+}
+
+/**
+ * Determines whether simple local Undo on an advance allocation must be blocked
+ * because the invoice has already been confirmed/uploaded externally or marked paid on the portal.
+ * Pre-cutoff-anchor allocations (which do not alter balance on Undo) remain reversible for `portal_paid`
+ * unless an external portal upload was actually initiated/confirmed on that allocation.
+ */
+export function getAllocationUndoLockReason(
+  alloc: Pick<
+    AdvanceAllocation,
+    'portalUploadState' | 'portalBlobId' | 'portalVerifiedAt' | 'includedInAnchor'
+  >,
+  invoice?: Pick<InvoiceRecord, 'isPaid' | 'documentsBlobId'> | null,
+  portalInfo?: AllocationUndoPortalInfo
+): AllocationUndoLockResult {
+  const uploadState = portalInfo?.portalUploadState ?? alloc.portalUploadState ?? null;
+  const blobId = (portalInfo?.portalBlobId ?? alloc.portalBlobId ?? '').trim();
+  const verifiedAt = (portalInfo?.portalVerifiedAt ?? alloc.portalVerifiedAt ?? '').trim();
+  const includedInAnchor = portalInfo?.includedInAnchor ?? alloc.includedInAnchor ?? false;
+
+  if (uploadState === 'confirmed' || Boolean(verifiedAt) || Boolean(blobId)) {
+    return {
+      locked: true,
+      reasonCode: 'portal_confirmed',
+      messageRo:
+        'Nu poți anula simplu această alocare deoarece dovada acoperirii din avans a fost confirmată pe portal (anularea locală nu anulează încărcarea de pe portal). Folosește „Confirmă sold” / „Actualizează soldul” pentru o reconciliere explicită cu istoric.'
+    };
+  }
+
+  if (uploadState === 'pending_uncertain') {
+    return {
+      locked: true,
+      reasonCode: 'portal_upload_uncertain',
+      messageRo:
+        'Nu poți anula simplu această alocare deoarece încărcarea dovezii pe portal a rămas în stare incertă (întreruptă sau neconfirmată). Verifică factura pe muntenia.e-utilitati.ro și folosește „Confirmă sold” / „Actualizează soldul” pentru reconciliere explicită.'
+    };
+  }
+
+  if (invoice?.isPaid && !includedInAnchor) {
+    return {
+      locked: true,
+      reasonCode: 'portal_paid',
+      messageRo:
+        'Nu poți anula simplu această alocare deoarece factura apare deja achitată pe portal (anularea locală ar putea crea un sold fictiv în avans). Folosește „Confirmă sold” / „Actualizează soldul” pentru o reconciliere explicită cu istoric.'
+    };
+  }
+
+  return { locked: false };
+}
+
+/**
+ * Pure candidate selector for linking already-paid portal invoices to an advance source adjustment.
+ * Enforces:
+ * - Same `(portalAccountId, consumptionId)`
+ * - Strict provider isolation via `doesAdvanceSourceMatchProvider`
+ * - Excludes source invoice, hidden invoices, non-positive invoices, same-source allocations/adjustments,
+ *   and any invoice already covered in full (`remainingEligibleBani <= 0n`) across ALL advance sources.
+ */
+export function getPaidLinkCandidatesForSource(input: {
+  source: Pick<
+    AdvanceSource,
+    | 'id'
+    | 'portalAccountId'
+    | 'consumptionId'
+    | 'providerName'
+    | 'providerCif'
+    | 'sourceInvoiceRecordId'
+  >;
+  invoices: ReadonlyArray<InvoiceRecord>;
+  allocations: ReadonlyArray<
+    Pick<AdvanceAllocation, 'advanceSourceId' | 'targetInvoiceRecordId' | 'allocatedBani' | 'status'>
+  >;
+  reconciliations: ReadonlyArray<
+    Pick<
+      AdvanceReconciliation,
+      'advanceSourceId' | 'kind' | 'status' | 'deltaBani' | 'linkedInvoiceRecordId'
+    >
+  >;
+}): InvoiceRecord[] {
+  const { source, invoices, allocations, reconciliations } = input;
+  const alreadyLinkedThisSource = new Set<string>();
+  for (const r of reconciliations) {
+    if (r.status === 'active' && r.advanceSourceId === source.id && r.linkedInvoiceRecordId) {
+      alreadyLinkedThisSource.add(r.linkedInvoiceRecordId);
+    }
+  }
+  const alreadyAllocatedThisSource = new Set<string>();
+  for (const a of allocations) {
+    if (a.status === 'active' && a.advanceSourceId === source.id) {
+      alreadyAllocatedThisSource.add(a.targetInvoiceRecordId);
+    }
+  }
+
+  return invoices
+    .filter((inv) => {
+      if (
+        inv.portalAccountId !== source.portalAccountId ||
+        inv.consumptionId !== source.consumptionId
+      ) {
+        return false;
+      }
+      if (!inv.isPaid || inv.isHidden) return false;
+      if (source.sourceInvoiceRecordId && inv.id === source.sourceInvoiceRecordId) return false;
+      if (alreadyLinkedThisSource.has(inv.id)) return false;
+      if (alreadyAllocatedThisSource.has(inv.id)) return false;
+      if (safeBani(inv.sumaBani) <= 0n) return false;
+
+      const provMatch = doesAdvanceSourceMatchProvider(
+        { providerName: source.providerName, providerCif: source.providerCif },
+        { providerName: inv.providerName, providerCif: inv.cif }
+      );
+      if (!provMatch.matches) return false;
+
+      const usage = computeInvoiceAdvanceUsage({
+        invoiceRecordId: inv.id,
+        invoiceGrossBani: inv.sumaBani,
+        allocations,
+        reconciliations
+      });
+      return usage.remainingEligibleBani > 0n;
+    })
+    .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''));
 }

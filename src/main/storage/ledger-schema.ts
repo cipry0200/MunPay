@@ -11,6 +11,7 @@ import type {
   AdvanceAllocation,
   AdvanceAllocationStatus,
   AdvanceCutoffMode,
+  AdvancePortalUploadState,
   AdvanceReconciliation,
   AdvanceReconciliationKind,
   AdvanceReconciliationStatus,
@@ -37,7 +38,7 @@ import type {
 
 export { STATUS_PROTECTION_RANK };
 
-export const LATEST_SCHEMA_VERSION = 12;
+export const LATEST_SCHEMA_VERSION = 13;
 
 export const NON_LOCKING_SQL_LIST = NON_LOCKING_STATUSES.map((s) => `'${s}'`).join(', ');
 
@@ -540,6 +541,38 @@ export function applyLedgerMigrations(db: DatabaseSync, fromVersion: number): vo
     }
     db.exec('PRAGMA user_version = 12;');
   }
+
+  if (fromVersion < 13) {
+    const srcCols = db.prepare('PRAGMA table_info(advance_sources)').all() as SqlRow[];
+    if (!srcCols.some((c) => asString(c.name) === 'provider_cif')) {
+      db.exec('ALTER TABLE advance_sources ADD COLUMN provider_cif TEXT;');
+    }
+    const allocCols = db.prepare('PRAGMA table_info(advance_allocations)').all() as SqlRow[];
+    if (!allocCols.some((c) => asString(c.name) === 'portal_upload_state')) {
+      db.exec('ALTER TABLE advance_allocations ADD COLUMN portal_upload_state TEXT;');
+    }
+    db.exec(`
+      UPDATE advance_allocations
+      SET portal_upload_state = 'confirmed'
+      WHERE portal_upload_state IS NULL
+        AND (
+          (portal_verified_at IS NOT NULL AND TRIM(portal_verified_at) != '')
+          OR (portal_blob_id IS NOT NULL AND TRIM(portal_blob_id) != '')
+        );
+    `);
+    db.exec(`
+      UPDATE advance_sources
+      SET provider_cif = (
+        SELECT NULLIF(TRIM(i.cif), '')
+        FROM invoices_cache i
+        WHERE i.id = advance_sources.source_invoice_record_id
+      )
+      WHERE provider_cif IS NULL
+        AND source_invoice_record_id IS NOT NULL
+        AND TRIM(provider_name) != '';
+    `);
+    db.exec('PRAGMA user_version = 13;');
+  }
 }
 
 export function mapPortalAccountRow(row: SqlRow): PortalAccount {
@@ -586,6 +619,18 @@ export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
   const remaining = BigInt(remainingStr || '0');
   const advancePortalBlobId = asNullableString(row.advance_portal_blob_id);
   const advancePortalVerifiedAt = asNullableString(row.advance_portal_verified_at);
+  const rawAdvUploadState = asNullableString(row.advance_portal_upload_state);
+  const advancePortalUploadState: AdvancePortalUploadState | null =
+    rawAdvUploadState === 'confirmed' || rawAdvUploadState === 'pending_uncertain'
+      ? rawAdvUploadState
+      : advancePortalVerifiedAt || advancePortalBlobId
+        ? 'confirmed'
+        : null;
+  const advanceLinkedAdj = BigInt(asString(row.advance_linked_adj_bani, '0'));
+  const suma = BigInt(asString(row.suma_bani, '0'));
+  const hasDoubleCountingConflict =
+    asBool(row.advance_double_counting_conflict) ||
+    (suma > 0n && advanceCovered + advanceLinkedAdj > suma);
   const allPreAnchor = asBool(row.advance_all_pre_anchor);
   const advanceFields: Partial<InvoiceRecord> = {};
   if (advanceCovered > 0n) {
@@ -594,12 +639,18 @@ export function mapInvoiceRow(row: SqlRow): InvoiceRecord {
     advanceFields.netToPayBani = netToPay.toString(10);
     if (advancePortalBlobId) advanceFields.advancePortalBlobId = advancePortalBlobId;
     if (advancePortalVerifiedAt) advanceFields.advancePortalVerifiedAt = advancePortalVerifiedAt;
+    if (advancePortalUploadState) {
+      advanceFields.advancePortalUploadState = advancePortalUploadState;
+    }
     if (!isPaid && remaining < advanceCovered) {
       advanceFields.advanceOverAllocated = true;
     }
     if (isPaid && !activeTransferId && !advancePortalVerifiedAt && !allPreAnchor) {
       advanceFields.advancePortalPaidConflict = true;
     }
+  }
+  if (hasDoubleCountingConflict) {
+    advanceFields.advanceDoubleCountingConflict = true;
   }
 
   return {
@@ -651,6 +702,7 @@ export function mapAdvanceSourceRow(row: SqlRow): AdvanceSource {
     consumptionId: asString(row.consumption_id),
     locationName: asString(row.location_name),
     providerName: asString(row.provider_name),
+    providerCif: asNullableString(row.provider_cif),
     sourceKind: asString(row.source_kind) as AdvanceSourceKind,
     sourceInvoiceRecordId: asNullableString(row.source_invoice_record_id),
     sourceInvoiceNumber: asString(row.source_invoice_number),
@@ -666,6 +718,15 @@ export function mapAdvanceSourceRow(row: SqlRow): AdvanceSource {
 }
 
 export function mapAdvanceAllocationRow(row: SqlRow): AdvanceAllocation {
+  const portalBlobId = asNullableString(row.portal_blob_id);
+  const portalVerifiedAt = asNullableString(row.portal_verified_at);
+  const rawUploadState = asNullableString(row.portal_upload_state);
+  const portalUploadState: AdvancePortalUploadState | null =
+    rawUploadState === 'confirmed' || rawUploadState === 'pending_uncertain'
+      ? rawUploadState
+      : portalVerifiedAt || portalBlobId
+        ? 'confirmed'
+        : null;
   return {
     id: asString(row.id),
     advanceSourceId: asString(row.advance_source_id),
@@ -681,9 +742,10 @@ export function mapAdvanceAllocationRow(row: SqlRow): AdvanceAllocation {
     note: asString(row.note),
     createdAt: asString(row.created_at),
     reversedAt: asNullableString(row.reversed_at),
-    portalBlobId: asNullableString(row.portal_blob_id),
-    portalVerifiedAt: asNullableString(row.portal_verified_at),
-    portalProofRelPath: asNullableString(row.portal_proof_rel_path)
+    portalBlobId,
+    portalVerifiedAt,
+    portalProofRelPath: asNullableString(row.portal_proof_rel_path),
+    portalUploadState
   };
 }
 

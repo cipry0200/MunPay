@@ -19,7 +19,12 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   computeAdvanceSourceBalance,
+  computeInvoiceAdvanceUsage,
+  doesAdvanceSourceMatchProvider,
+  getAllocationUndoLockReason,
   isAllocationIncludedInAnchor,
+  normalizeAdvanceProviderKey,
+  normalizeCif,
   pickActiveAdvanceCheckpoint
 } from '../../shared/advance';
 import {
@@ -456,6 +461,49 @@ export class LedgerStore implements ILedgerStore {
           inv.updatedAt
         );
       }
+
+      // Auto-reconcile any interrupted ('pending_uncertain') advance proof upload whose target
+      // invoice is now confirmed paid WITH a portal proof document ID during sync.
+      const pendingToConfirm = db
+        .prepare(
+          `SELECT DISTINCT a.target_invoice_record_id AS invoice_record_id,
+                  TRIM(i.documents_blob_id) AS portal_blob_id
+           FROM advance_allocations a
+           INNER JOIN invoices_cache i ON i.id = a.target_invoice_record_id
+           WHERE a.status = 'active'
+             AND a.portal_upload_state = 'pending_uncertain'
+             AND i.portal_account_id = ?
+             AND i.is_paid = 1
+             AND i.documents_blob_id IS NOT NULL
+             AND TRIM(i.documents_blob_id) != ''`
+        )
+        .all(portalAccountId) as SqlRow[];
+      if (pendingToConfirm.length > 0) {
+        const reconciledAt = new Date().toISOString();
+        const confirmAllocStmt = db.prepare(
+          `UPDATE advance_allocations
+           SET portal_upload_state = 'confirmed',
+               portal_blob_id = COALESCE(?, portal_blob_id),
+               portal_verified_at = COALESCE(portal_verified_at, ?)
+           WHERE target_invoice_record_id = ?
+             AND status = 'active'
+             AND portal_upload_state = 'pending_uncertain'`
+        );
+        const auditStmt = db.prepare(
+          `INSERT INTO audit_events (at, scope, level, entity_id, message)
+           VALUES (?, 'advance', 'info', ?, ?)`
+        );
+        for (const row of pendingToConfirm) {
+          const invRecId = asString(row.invoice_record_id);
+          const blobId = asString(row.portal_blob_id) || null;
+          confirmAllocStmt.run(blobId, reconciledAt, invRecId);
+          auditStmt.run(
+            reconciledAt,
+            invRecId,
+            `Încărcarea dovezii de avans pe portal a fost confirmată automat la sincronizare (blob=${blobId ?? 'n/a'}).`
+          );
+        }
+      }
     });
   }
 
@@ -468,7 +516,9 @@ export class LedgerStore implements ILedgerStore {
                 h.hidden_at AS hidden_at,
                 COALESCE(adv.advance_covered_bani, 0) AS advance_covered_bani,
                 adv.advance_portal_blob_id AS advance_portal_blob_id,
-                adv.advance_portal_verified_at AS advance_portal_verified_at
+                adv.advance_portal_verified_at AS advance_portal_verified_at,
+                adv.advance_portal_upload_state AS advance_portal_upload_state,
+                COALESCE(adj.advance_linked_adj_bani, 0) AS advance_linked_adj_bani
          FROM invoices_cache i
          LEFT JOIN payment_transfers t
            ON t.portal_account_id = i.portal_account_id
@@ -483,12 +533,25 @@ export class LedgerStore implements ILedgerStore {
            SELECT target_invoice_record_id,
                   SUM(allocated_bani) AS advance_covered_bani,
                   MAX(portal_blob_id) AS advance_portal_blob_id,
-                  MAX(portal_verified_at) AS advance_portal_verified_at
+                  MAX(portal_verified_at) AS advance_portal_verified_at,
+                  CASE
+                    WHEN MAX(CASE WHEN portal_upload_state = 'confirmed' OR (portal_verified_at IS NOT NULL AND TRIM(portal_verified_at) != '') OR (portal_blob_id IS NOT NULL AND TRIM(portal_blob_id) != '') THEN 1 ELSE 0 END) = 1 THEN 'confirmed'
+                    WHEN MAX(CASE WHEN portal_upload_state = 'pending_uncertain' THEN 1 ELSE 0 END) = 1 THEN 'pending_uncertain'
+                    ELSE NULL
+                  END AS advance_portal_upload_state
            FROM advance_allocations
            WHERE status = 'active'
            GROUP BY target_invoice_record_id
          ) adv
            ON adv.target_invoice_record_id = i.id
+         LEFT JOIN (
+           SELECT linked_invoice_record_id,
+                  SUM(CASE WHEN delta_bani < 0 THEN -delta_bani ELSE 0 END) AS advance_linked_adj_bani
+           FROM advance_reconciliations
+           WHERE status = 'active' AND kind = 'adjustment' AND linked_invoice_record_id IS NOT NULL
+           GROUP BY linked_invoice_record_id
+         ) adj
+           ON adj.linked_invoice_record_id = i.id
          WHERE i.portal_account_id = ?
          ORDER BY i.is_paid ASC, i.issue_date DESC, i.location_name ASC`
       : `SELECT i.*, t.id AS active_transfer_id, t.status AS active_transfer_status,
@@ -497,7 +560,9 @@ export class LedgerStore implements ILedgerStore {
                 h.hidden_at AS hidden_at,
                 COALESCE(adv.advance_covered_bani, 0) AS advance_covered_bani,
                 adv.advance_portal_blob_id AS advance_portal_blob_id,
-                adv.advance_portal_verified_at AS advance_portal_verified_at
+                adv.advance_portal_verified_at AS advance_portal_verified_at,
+                adv.advance_portal_upload_state AS advance_portal_upload_state,
+                COALESCE(adj.advance_linked_adj_bani, 0) AS advance_linked_adj_bani
          FROM invoices_cache i
          LEFT JOIN payment_transfers t
            ON t.portal_account_id = i.portal_account_id
@@ -512,12 +577,25 @@ export class LedgerStore implements ILedgerStore {
            SELECT target_invoice_record_id,
                   SUM(allocated_bani) AS advance_covered_bani,
                   MAX(portal_blob_id) AS advance_portal_blob_id,
-                  MAX(portal_verified_at) AS advance_portal_verified_at
+                  MAX(portal_verified_at) AS advance_portal_verified_at,
+                  CASE
+                    WHEN MAX(CASE WHEN portal_upload_state = 'confirmed' OR (portal_verified_at IS NOT NULL AND TRIM(portal_verified_at) != '') OR (portal_blob_id IS NOT NULL AND TRIM(portal_blob_id) != '') THEN 1 ELSE 0 END) = 1 THEN 'confirmed'
+                    WHEN MAX(CASE WHEN portal_upload_state = 'pending_uncertain' THEN 1 ELSE 0 END) = 1 THEN 'pending_uncertain'
+                    ELSE NULL
+                  END AS advance_portal_upload_state
            FROM advance_allocations
            WHERE status = 'active'
            GROUP BY target_invoice_record_id
          ) adv
            ON adv.target_invoice_record_id = i.id
+         LEFT JOIN (
+           SELECT linked_invoice_record_id,
+                  SUM(CASE WHEN delta_bani < 0 THEN -delta_bani ELSE 0 END) AS advance_linked_adj_bani
+           FROM advance_reconciliations
+           WHERE status = 'active' AND kind = 'adjustment' AND linked_invoice_record_id IS NOT NULL
+           GROUP BY linked_invoice_record_id
+         ) adj
+           ON adj.linked_invoice_record_id = i.id
          ORDER BY i.is_paid ASC, i.issue_date DESC, i.location_name ASC`;
 
     const rows = portalAccountId
@@ -536,7 +614,9 @@ export class LedgerStore implements ILedgerStore {
                 h.hidden_at AS hidden_at,
                 COALESCE(adv.advance_covered_bani, 0) AS advance_covered_bani,
                 adv.advance_portal_blob_id AS advance_portal_blob_id,
-                adv.advance_portal_verified_at AS advance_portal_verified_at
+                adv.advance_portal_verified_at AS advance_portal_verified_at,
+                adv.advance_portal_upload_state AS advance_portal_upload_state,
+                COALESCE(adj.advance_linked_adj_bani, 0) AS advance_linked_adj_bani
          FROM invoices_cache i
          LEFT JOIN payment_transfers t
            ON t.portal_account_id = i.portal_account_id
@@ -551,12 +631,25 @@ export class LedgerStore implements ILedgerStore {
            SELECT target_invoice_record_id,
                   SUM(allocated_bani) AS advance_covered_bani,
                   MAX(portal_blob_id) AS advance_portal_blob_id,
-                  MAX(portal_verified_at) AS advance_portal_verified_at
+                  MAX(portal_verified_at) AS advance_portal_verified_at,
+                  CASE
+                    WHEN MAX(CASE WHEN portal_upload_state = 'confirmed' OR (portal_verified_at IS NOT NULL AND TRIM(portal_verified_at) != '') OR (portal_blob_id IS NOT NULL AND TRIM(portal_blob_id) != '') THEN 1 ELSE 0 END) = 1 THEN 'confirmed'
+                    WHEN MAX(CASE WHEN portal_upload_state = 'pending_uncertain' THEN 1 ELSE 0 END) = 1 THEN 'pending_uncertain'
+                    ELSE NULL
+                  END AS advance_portal_upload_state
            FROM advance_allocations
            WHERE status = 'active'
            GROUP BY target_invoice_record_id
          ) adv
            ON adv.target_invoice_record_id = i.id
+         LEFT JOIN (
+           SELECT linked_invoice_record_id,
+                  SUM(CASE WHEN delta_bani < 0 THEN -delta_bani ELSE 0 END) AS advance_linked_adj_bani
+           FROM advance_reconciliations
+           WHERE status = 'active' AND kind = 'adjustment' AND linked_invoice_record_id IS NOT NULL
+           GROUP BY linked_invoice_record_id
+         ) adj
+           ON adj.linked_invoice_record_id = i.id
          WHERE i.id = ?`
       )
       .get(invoiceRecordId) as SqlRow | undefined;
@@ -566,13 +659,18 @@ export class LedgerStore implements ILedgerStore {
 
   private enrichInvoicesAdvanceConflicts(db: DatabaseSync, rows: SqlRow[]): InvoiceRecord[] {
     const needsCheckIds: string[] = [];
+    const overlapCheckIds: string[] = [];
     for (const r of rows) {
       const covered = BigInt(asString(r.advance_covered_bani, '0'));
+      const linkedAdj = BigInt(asString(r.advance_linked_adj_bani, '0'));
       const isPaid = asNumber(r.is_paid, 0) !== 0;
       const activeTransfer = asNullableString(r.active_transfer_id);
       const portalVerified = asNullableString(r.advance_portal_verified_at);
       if (isPaid && !activeTransfer && !portalVerified && covered > 0n) {
         needsCheckIds.push(asString(r.id));
+      }
+      if (covered > 0n && linkedAdj > 0n) {
+        overlapCheckIds.push(asString(r.id));
       }
     }
     const allPreAnchorSet = new Set<string>();
@@ -626,11 +724,38 @@ export class LedgerStore implements ILedgerStore {
         }
       }
     }
-    return rows.map((r) =>
-      this.mapInvoice(
-        allPreAnchorSet.has(asString(r.id)) ? { ...r, advance_all_pre_anchor: 1 } : r
-      )
-    );
+    const sameSourceOverlapSet = new Set<string>();
+    if (overlapCheckIds.length > 0) {
+      const placeholders = overlapCheckIds.map(() => '?').join(',');
+      const overlapRows = db
+        .prepare(
+          `SELECT DISTINCT a.target_invoice_record_id AS inv_id
+           FROM advance_allocations a
+           INNER JOIN advance_reconciliations r
+             ON r.advance_source_id = a.advance_source_id
+            AND r.linked_invoice_record_id = a.target_invoice_record_id
+           WHERE a.status = 'active'
+             AND r.status = 'active'
+             AND r.kind = 'adjustment'
+             AND r.delta_bani < 0
+             AND a.target_invoice_record_id IN (${placeholders})`
+        )
+        .all(...overlapCheckIds) as SqlRow[];
+      for (const orow of overlapRows) {
+        sameSourceOverlapSet.add(asString(orow.inv_id));
+      }
+    }
+    return rows.map((r) => {
+      const invId = asString(r.id);
+      const isPreAnchor = allPreAnchorSet.has(invId);
+      const hasOverlap = sameSourceOverlapSet.has(invId);
+      if (!isPreAnchor && !hasOverlap) return this.mapInvoice(r);
+      return this.mapInvoice({
+        ...r,
+        ...(isPreAnchor ? { advance_all_pre_anchor: 1 } : {}),
+        ...(hasOverlap ? { advance_double_counting_conflict: 1 } : {})
+      });
+    });
   }
 
   listHiddenInvoices(): HiddenInvoiceRecord[] {
@@ -1448,51 +1573,95 @@ export class LedgerStore implements ILedgerStore {
     return new Date(targetMs).toISOString();
   }
 
-  private hydrateAdvanceSource(db: DatabaseSync, sourceRow: SqlRow): AdvanceSource {
-    const base = mapAdvanceSourceRow(sourceRow);
-    const reconRows = db
-      .prepare(
-        `SELECT * FROM advance_reconciliations
-         WHERE advance_source_id = ? AND status = 'active'
-         ORDER BY effective_date DESC, created_at DESC, id DESC`
+  private hydrateAdvanceSources(db: DatabaseSync, sourceRows: SqlRow[]): AdvanceSource[] {
+    if (sourceRows.length === 0) return [];
+    const bases = sourceRows.map((r) => mapAdvanceSourceRow(r));
+    const sourceIds = bases.map((b) => b.id);
+    const sourceInvoiceIds = Array.from(
+      new Set(
+        bases
+          .map((b) => b.sourceInvoiceRecordId)
+          .filter((id): id is string => id !== null && id.length > 0)
       )
-      .all(base.id) as SqlRow[];
-    const allocRows = db
-      .prepare(
-        `SELECT * FROM advance_allocations
-         WHERE advance_source_id = ? AND status = 'active'`
-      )
-      .all(base.id) as SqlRow[];
+    );
 
-    const reconciliations = reconRows.map((r) => mapAdvanceReconciliationRow(r));
-    const allocations = allocRows.map((r) => mapAdvanceAllocationRow(r));
-    const balance = computeAdvanceSourceBalance({
-      initialAmountBani: base.initialAmountBani,
-      reconciliations,
-      allocations
-    });
+    const SQL_IN_CHUNK = 900;
+    const reconsBySource = new Map<string, AdvanceReconciliation[]>();
+    const allocsBySource = new Map<string, AdvanceAllocation[]>();
+    const issueDateByInvoiceId = new Map<string, string | null>();
 
-    let sourceIssueDate: string | null = null;
-    if (base.sourceInvoiceRecordId) {
-      const invRow = db
-        .prepare('SELECT issue_date FROM invoices_cache WHERE id = ? LIMIT 1')
-        .get(base.sourceInvoiceRecordId) as SqlRow | undefined;
-      sourceIssueDate = asNullableString(invRow?.issue_date);
+    for (let i = 0; i < sourceIds.length; i += SQL_IN_CHUNK) {
+      const chunk = sourceIds.slice(i, i + SQL_IN_CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const reconRows = db
+        .prepare(
+          `SELECT * FROM advance_reconciliations
+           WHERE status = 'active' AND advance_source_id IN (${placeholders})
+           ORDER BY effective_date DESC, created_at DESC, id DESC`
+        )
+        .all(...chunk) as SqlRow[];
+      for (const r of reconRows) {
+        const rec = mapAdvanceReconciliationRow(r);
+        const list = reconsBySource.get(rec.advanceSourceId);
+        if (list) list.push(rec);
+        else reconsBySource.set(rec.advanceSourceId, [rec]);
+      }
+
+      const allocRows = db
+        .prepare(
+          `SELECT * FROM advance_allocations
+           WHERE status = 'active' AND advance_source_id IN (${placeholders})`
+        )
+        .all(...chunk) as SqlRow[];
+      for (const r of allocRows) {
+        const alloc = mapAdvanceAllocationRow(r);
+        const list = allocsBySource.get(alloc.advanceSourceId);
+        if (list) list.push(alloc);
+        else allocsBySource.set(alloc.advanceSourceId, [alloc]);
+      }
     }
 
-    return {
-      ...base,
-      sourceIssueDate,
-      consumedBani: balance.postAnchorConsumedBani.toString(10),
-      remainingBani: balance.remainingBani.toString(10),
-      activeCheckpoint: balance.activeCheckpoint,
-      anchorBalanceBani: balance.anchorBalanceBani.toString(10),
-      postAnchorConsumedBani: balance.postAnchorConsumedBani.toString(10),
-      postAnchorAdjustmentsBani: balance.postAnchorAdjustmentsBani.toString(10),
-      includedInAnchorCount: balance.includedInAnchorCount,
-      includedInAnchorBani: balance.includedInAnchorBani.toString(10),
-      postAnchorCount: balance.postAnchorCount
-    };
+    for (let i = 0; i < sourceInvoiceIds.length; i += SQL_IN_CHUNK) {
+      const chunk = sourceInvoiceIds.slice(i, i + SQL_IN_CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const invRows = db
+        .prepare(`SELECT id, issue_date FROM invoices_cache WHERE id IN (${placeholders})`)
+        .all(...chunk) as SqlRow[];
+      for (const r of invRows) {
+        issueDateByInvoiceId.set(asString(r.id), asNullableString(r.issue_date));
+      }
+    }
+
+    return bases.map((base) => {
+      const reconciliations = reconsBySource.get(base.id) ?? [];
+      const allocations = allocsBySource.get(base.id) ?? [];
+      const balance = computeAdvanceSourceBalance({
+        initialAmountBani: base.initialAmountBani,
+        reconciliations,
+        allocations
+      });
+      const sourceIssueDate = base.sourceInvoiceRecordId
+        ? (issueDateByInvoiceId.get(base.sourceInvoiceRecordId) ?? null)
+        : null;
+
+      return {
+        ...base,
+        sourceIssueDate,
+        consumedBani: balance.postAnchorConsumedBani.toString(10),
+        remainingBani: balance.remainingBani.toString(10),
+        activeCheckpoint: balance.activeCheckpoint,
+        anchorBalanceBani: balance.anchorBalanceBani.toString(10),
+        postAnchorConsumedBani: balance.postAnchorConsumedBani.toString(10),
+        postAnchorAdjustmentsBani: balance.postAnchorAdjustmentsBani.toString(10),
+        includedInAnchorCount: balance.includedInAnchorCount,
+        includedInAnchorBani: balance.includedInAnchorBani.toString(10),
+        postAnchorCount: balance.postAnchorCount
+      };
+    });
+  }
+
+  private hydrateAdvanceSource(db: DatabaseSync, sourceRow: SqlRow): AdvanceSource {
+    return this.hydrateAdvanceSources(db, [sourceRow])[0]!;
   }
 
   private loadActiveReconciliationsForSource(
@@ -1552,7 +1721,7 @@ export class LedgerStore implements ILedgerStore {
     const rows = db
       .prepare(`SELECT * FROM advance_sources ${where} ORDER BY status ASC, created_at DESC, id ASC`)
       .all(...params) as SqlRow[];
-    return rows.map((r) => this.hydrateAdvanceSource(db, r));
+    return this.hydrateAdvanceSources(db, rows);
   }
 
   getAdvanceSource(advanceSourceId: string): AdvanceSource | null {
@@ -1678,6 +1847,8 @@ export class LedgerStore implements ILedgerStore {
     consumptionId: string;
     locationName?: string;
     providerName?: string;
+    providerCif?: string | null;
+    allowAnyProvider?: boolean;
     sourceKind: AdvanceSourceKind;
     sourceInvoiceRecordId?: string | null;
     sourceInvoiceNumber?: string;
@@ -1708,7 +1879,9 @@ export class LedgerStore implements ILedgerStore {
         )
         .get(input.portalAccountId, input.consumptionId) as SqlRow | undefined;
       let locationName = input.locationName?.trim() || asString(locRow?.name).trim();
-      const providerName = input.providerName?.trim() ?? '';
+      let providerName = input.providerName?.trim() ?? '';
+      let providerCif: string | null =
+        input.providerCif !== undefined ? input.providerCif?.trim().slice(0, 40) || null : null;
       let sourceInvoiceRecordId: string | null = input.sourceInvoiceRecordId?.trim() || null;
       let sourceInvoiceNumber = input.sourceInvoiceNumber?.trim() ?? '';
       let sourceTransferId: string | null = input.sourceTransferId?.trim() || null;
@@ -1765,6 +1938,23 @@ export class LedgerStore implements ILedgerStore {
           );
         }
         locationName = locationName || asString(invRow.location_name);
+        if (input.allowAnyProvider === true) {
+          providerName = '';
+          providerCif = null;
+        } else {
+          if (input.providerName === undefined) {
+            providerName = asString(invRow.provider_name).trim();
+          }
+          if (!providerName.trim()) {
+            throw new Error(
+              'Selectează un furnizor pentru acest avans sau bifează explicit „Valabil pentru orice furnizor”.'
+            );
+          }
+          if (input.providerCif === undefined) {
+            const invCif = asString(invRow.cif).trim().slice(0, 40);
+            if (invCif) providerCif = invCif;
+          }
+        }
         if (!sourceInvoiceNumber) {
           sourceInvoiceNumber = asString(invRow.invoice_number);
         }
@@ -1773,6 +1963,34 @@ export class LedgerStore implements ILedgerStore {
         }
       } else {
         sourceInvoiceRecordId = null;
+        if (input.allowAnyProvider === true) {
+          providerName = '';
+          providerCif = null;
+        } else if (!providerName.trim()) {
+          throw new Error(
+            'Selectează un furnizor pentru acest avans sau bifează explicit „Valabil pentru orice furnizor”.'
+          );
+        } else if (input.providerCif === undefined) {
+          const targetKey = normalizeAdvanceProviderKey(providerName);
+          const locInvRows = db
+            .prepare(
+              `SELECT DISTINCT provider_name, TRIM(cif) AS cif
+               FROM invoices_cache
+               WHERE portal_account_id = ? AND consumption_id = ?
+                 AND cif IS NOT NULL AND TRIM(cif) != ''`
+            )
+            .all(input.portalAccountId, input.consumptionId) as SqlRow[];
+          const matchingCifs = new Set<string>();
+          for (const row of locInvRows) {
+            if (normalizeAdvanceProviderKey(asString(row.provider_name)) === targetKey) {
+              const norm = normalizeCif(asString(row.cif));
+              if (norm) matchingCifs.add(norm);
+            }
+          }
+          if (matchingCifs.size === 1) {
+            providerCif = [...matchingCifs][0]!;
+          }
+        }
       }
 
       if (!locationName) {
@@ -1782,16 +2000,17 @@ export class LedgerStore implements ILedgerStore {
       const id = `adv_${randomUUID()}`;
       db.prepare(
         `INSERT INTO advance_sources (
-           id, portal_account_id, consumption_id, location_name, provider_name,
+           id, portal_account_id, consumption_id, location_name, provider_name, provider_cif,
            source_kind, source_invoice_record_id, source_invoice_number, source_transfer_id,
            initial_amount_bani, note, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
       ).run(
         id,
         input.portalAccountId,
         input.consumptionId,
         locationName,
         providerName,
+        providerCif,
         input.sourceKind,
         sourceInvoiceRecordId,
         sourceInvoiceNumber,
@@ -1859,13 +2078,15 @@ export class LedgerStore implements ILedgerStore {
   }
 
   /**
-   * Metadata-only update (`note`, `providerName`).
+   * Metadata-only update (`note`, `providerName`, `providerCif`).
    * `initial_amount_bani` is strictly immutable once created — use `recordAdvanceCheckpoint`
    * to confirm balances from Conference accounting tables.
    */
   updateAdvanceSource(input: {
     advanceSourceId: string;
     providerName?: string;
+    providerCif?: string | null;
+    allowAnyProvider?: boolean;
     note?: string;
   }): AdvanceSource {
     return this.inTransaction((db) => {
@@ -1877,21 +2098,40 @@ export class LedgerStore implements ILedgerStore {
         throw new Error('Sursa de avans este arhivată și nu mai poate fi modificată.');
       }
 
-      const finalProvider =
-        input.providerName !== undefined ? input.providerName.trim().slice(0, 160) : existing.providerName;
+      let finalProvider = existing.providerName;
+      let finalProviderCif = existing.providerCif ?? null;
+      if (input.allowAnyProvider === true) {
+        finalProvider = '';
+        finalProviderCif = null;
+      } else {
+        if (input.providerName !== undefined) {
+          finalProvider = input.providerName.trim().slice(0, 160);
+          if (!finalProvider) {
+            throw new Error(
+              'Selectează un furnizor sau bifează explicit „Valabil pentru orice furnizor”.'
+            );
+          }
+        }
+        if (input.providerCif !== undefined) {
+          finalProviderCif = input.providerCif?.trim().slice(0, 40) || null;
+        }
+      }
       const finalNote =
         input.note !== undefined ? input.note.trim().slice(0, 240) : existing.note;
       const now = new Date().toISOString();
 
       db.prepare(
         `UPDATE advance_sources
-         SET provider_name = ?, note = ?, updated_at = ?
+         SET provider_name = ?, provider_cif = ?, note = ?, updated_at = ?
          WHERE id = ?`
-      ).run(finalProvider, finalNote, now, input.advanceSourceId);
+      ).run(finalProvider, finalProviderCif, finalNote, now, input.advanceSourceId);
 
       const changes: string[] = [];
-      if (input.providerName !== undefined && finalProvider !== existing.providerName) {
+      if (finalProvider !== existing.providerName) {
         changes.push('furnizor actualizat');
+      }
+      if (finalProviderCif !== (existing.providerCif ?? null)) {
+        changes.push('CIF furnizor actualizat');
       }
       if (input.note !== undefined && finalNote !== existing.note) {
         changes.push('notă actualizată');
@@ -2065,7 +2305,9 @@ export class LedgerStore implements ILedgerStore {
       const linkedInvId = input.linkedInvoiceRecordId?.trim() || null;
       if (linkedInvId) {
         const invRow = db
-          .prepare('SELECT portal_account_id, consumption_id, invoice_number FROM invoices_cache WHERE id = ?')
+          .prepare(
+            'SELECT portal_account_id, consumption_id, invoice_number, provider_name, cif, suma_bani FROM invoices_cache WHERE id = ?'
+          )
           .get(linkedInvId) as SqlRow | undefined;
         if (!invRow) {
           throw new Error('Factura asociată ajustării nu a fost găsită.');
@@ -2075,6 +2317,23 @@ export class LedgerStore implements ILedgerStore {
           asString(invRow.consumption_id) !== existing.consumptionId
         ) {
           throw new Error('Factura asociată nu aparține aceleiași locații.');
+        }
+        if (existing.sourceInvoiceRecordId && existing.sourceInvoiceRecordId === linkedInvId) {
+          throw new Error('Nu poți lega factura sursă de avans ca ajustare asupra ei înseși.');
+        }
+        const providerMatch = doesAdvanceSourceMatchProvider(
+          { providerName: existing.providerName, providerCif: existing.providerCif },
+          { providerName: asString(invRow.provider_name), providerCif: asString(invRow.cif) }
+        );
+        if (!providerMatch.matches) {
+          if (providerMatch.reason === 'ambiguous_target') {
+            throw new Error(
+              `Factura ${asString(invRow.invoice_number)} nu are furnizor/CIF identificabil și nu poate fi legată de un avans dedicat (${existing.providerName || existing.providerCif || 'furnizor specificat'}).`
+            );
+          }
+          throw new Error(
+            `Furnizor diferit: sursa de avans aparține lui „${existing.providerName || existing.providerCif}”, iar factura ${asString(invRow.invoice_number)} este de la „${asString(invRow.provider_name) || asString(invRow.cif)}”.`
+          );
         }
         const dupLink = db
           .prepare(
@@ -2087,6 +2346,38 @@ export class LedgerStore implements ILedgerStore {
           throw new Error(
             `Factura ${asString(invRow.invoice_number)} este deja legată de o ajustare activă pe acest avans.`
           );
+        }
+        const sameSourceAlloc = db
+          .prepare(
+            `SELECT id FROM advance_allocations
+             WHERE advance_source_id = ? AND target_invoice_record_id = ? AND status = 'active'
+             LIMIT 1`
+          )
+          .get(existing.id, linkedInvId) as SqlRow | undefined;
+        if (sameSourceAlloc) {
+          throw new Error(
+            `Factura ${asString(invRow.invoice_number)} are deja o alocare activă din această sursă de avans — nu poate fi scăzută din nou prin ajustare.`
+          );
+        }
+        if (deltaBani < 0n) {
+          const sumaBani = BigInt(asString(invRow.suma_bani, '0'));
+          if (sumaBani <= 0n) {
+            throw new Error(
+              `Factura ${asString(invRow.invoice_number)} nu are o valoare pozitivă eligibilă pentru scădere din avans.`
+            );
+          }
+          const usage = this.loadInvoiceAdvanceUsage(db, linkedInvId, sumaBani);
+          if (usage.remainingEligibleBani <= 0n) {
+            throw new Error(
+              `Factura ${asString(invRow.invoice_number)} este deja acoperită integral din avans (${formatRon(usage.totalCoveredBani)} din ${formatRon(sumaBani)}). Nu poți scădea din nou aceeași factură.`
+            );
+          }
+          const absDelta = -deltaBani;
+          if (absDelta > usage.remainingEligibleBani) {
+            throw new Error(
+              `Suma ajustării (${formatRon(absDelta)}) depășește valoarea eligibilă rămasă a facturii ${asString(invRow.invoice_number)} (${formatRon(usage.remainingEligibleBani)} eligibil din ${formatRon(sumaBani)}).`
+            );
+          }
         }
       }
 
@@ -2229,6 +2520,33 @@ export class LedgerStore implements ILedgerStore {
     });
   }
 
+  markAdvanceAllocationsPortalUploadPending(input: {
+    targetInvoiceRecordId: string;
+    startedAt?: string;
+    portalProofRelPath?: string | null;
+  }): void {
+    const now = input.startedAt ?? new Date().toISOString();
+    this.inTransaction((db) => {
+      db.prepare(
+        `UPDATE advance_allocations
+         SET portal_upload_state = CASE
+               WHEN portal_upload_state = 'confirmed' THEN 'confirmed'
+               ELSE 'pending_uncertain'
+             END,
+             portal_proof_rel_path = COALESCE(?, portal_proof_rel_path)
+         WHERE target_invoice_record_id = ? AND status = 'active'`
+      ).run(input.portalProofRelPath ?? null, input.targetInvoiceRecordId);
+      db.prepare(
+        `INSERT INTO audit_events (at, scope, level, entity_id, message)
+         VALUES (?, 'advance', 'info', ?, ?)`
+      ).run(
+        now,
+        input.targetInvoiceRecordId,
+        'Încărcare dovadă avans pe portal inițiată (stare pending_uncertain până la confirmare).'
+      );
+    });
+  }
+
   markAdvanceAllocationsPortalUploaded(input: {
     targetInvoiceRecordId: string;
     portalBlobId: string | null;
@@ -2240,7 +2558,8 @@ export class LedgerStore implements ILedgerStore {
         `UPDATE advance_allocations
          SET portal_blob_id = COALESCE(?, portal_blob_id),
              portal_verified_at = ?,
-             portal_proof_rel_path = COALESCE(?, portal_proof_rel_path)
+             portal_proof_rel_path = COALESCE(?, portal_proof_rel_path),
+             portal_upload_state = 'confirmed'
          WHERE target_invoice_record_id = ? AND status = 'active'`
       ).run(
         input.portalBlobId?.trim() || null,
@@ -2256,6 +2575,64 @@ export class LedgerStore implements ILedgerStore {
         input.targetInvoiceRecordId,
         `Dovada acoperirii din avans a fost încărcată pe portal (blob=${input.portalBlobId ?? 'n/a'}).`
       );
+    });
+  }
+
+  clearAdvanceAllocationsPortalUploadPending(input: {
+    targetInvoiceRecordId: string;
+    checkedAt: string;
+    reasonRo: string;
+  }): void {
+    this.inTransaction((db) => {
+      db.prepare(
+        `UPDATE advance_allocations
+         SET portal_upload_state = NULL
+         WHERE target_invoice_record_id = ?
+           AND status = 'active'
+           AND portal_upload_state = 'pending_uncertain'`
+      ).run(input.targetInvoiceRecordId);
+      db.prepare(
+        `INSERT INTO audit_events (at, scope, level, entity_id, message)
+         VALUES (?, 'advance', 'info', ?, ?)`
+      ).run(input.checkedAt, input.targetInvoiceRecordId, input.reasonRo);
+    });
+  }
+
+  private loadInvoiceAdvanceUsage(
+    db: DatabaseSync,
+    invoiceRecordId: string,
+    invoiceGrossBani: string | bigint
+  ) {
+    const allocRows = db
+      .prepare(
+        `SELECT advance_source_id, target_invoice_record_id, allocated_bani, status
+         FROM advance_allocations
+         WHERE target_invoice_record_id = ? AND status = 'active'`
+      )
+      .all(invoiceRecordId) as SqlRow[];
+    const reconRows = db
+      .prepare(
+        `SELECT advance_source_id, kind, status, delta_bani, linked_invoice_record_id
+         FROM advance_reconciliations
+         WHERE linked_invoice_record_id = ? AND status = 'active' AND kind = 'adjustment'`
+      )
+      .all(invoiceRecordId) as SqlRow[];
+    return computeInvoiceAdvanceUsage({
+      invoiceRecordId,
+      invoiceGrossBani,
+      allocations: allocRows.map((r) => ({
+        advanceSourceId: asString(r.advance_source_id),
+        targetInvoiceRecordId: asString(r.target_invoice_record_id),
+        allocatedBani: asString(r.allocated_bani, '0'),
+        status: asString(r.status) as 'active' | 'reversed'
+      })),
+      reconciliations: reconRows.map((r) => ({
+        advanceSourceId: asString(r.advance_source_id),
+        kind: asString(r.kind) as 'checkpoint' | 'adjustment',
+        status: asString(r.status) as 'active' | 'reversed',
+        deltaBani: asString(r.delta_bani, '0'),
+        linkedInvoiceRecordId: asNullableString(r.linked_invoice_record_id)
+      }))
     });
   }
 
@@ -2306,6 +2683,21 @@ export class LedgerStore implements ILedgerStore {
     }
     if (source.sourceInvoiceRecordId && source.sourceInvoiceRecordId === targetInvoiceRecordId) {
       throw new Error('Nu poți aloca o factură de avans asupra ei înseși.');
+    }
+
+    const providerMatch = doesAdvanceSourceMatchProvider(
+      { providerName: source.providerName, providerCif: source.providerCif },
+      { providerName: asString(invRow.provider_name), providerCif: asString(invRow.cif) }
+    );
+    if (!providerMatch.matches) {
+      if (providerMatch.reason === 'ambiguous_target') {
+        throw new Error(
+          `Factura ${asString(invRow.invoice_number)} nu are furnizor/CIF identificabil și nu poate fi acoperită dintr-un avans dedicat (${source.providerName || source.providerCif || 'furnizor specificat'}).`
+        );
+      }
+      throw new Error(
+        `Furnizor diferit: sursa de avans aparține lui „${source.providerName || source.providerCif}”, iar factura ${asString(invRow.invoice_number)} este de la „${asString(invRow.provider_name) || asString(invRow.cif)}”. Nu poți acoperi un furnizor din avansul altui furnizor.`
+      );
     }
 
     const hiddenRow = db
@@ -2362,16 +2754,28 @@ export class LedgerStore implements ILedgerStore {
       );
     }
 
-    const coveredRow = db
+    const existingSameSourceAdj = db
       .prepare(
-        `SELECT COALESCE(SUM(allocated_bani), 0) AS covered
-         FROM advance_allocations
-         WHERE target_invoice_record_id = ? AND status = 'active'`
+        `SELECT id FROM advance_reconciliations
+         WHERE advance_source_id = ? AND linked_invoice_record_id = ? AND status = 'active' AND kind = 'adjustment'
+         LIMIT 1`
       )
-      .get(targetInvoiceRecordId) as SqlRow | undefined;
-    const alreadyCovered = BigInt(asString(coveredRow?.covered, '0'));
+      .get(source.id, targetInvoiceRecordId) as SqlRow | undefined;
+    if (existingSameSourceAdj) {
+      throw new Error(
+        `Factura ${asString(invRow.invoice_number)} este deja legată de o ajustare activă pe această sursă de avans.`
+      );
+    }
+
+    const sumaBani = BigInt(asString(invRow.suma_bani, '0'));
     const portalRemaining = BigInt(asString(invRow.remaining_bani, '0'));
-    const netToPay = portalRemaining > alreadyCovered ? portalRemaining - alreadyCovered : 0n;
+    const usage = this.loadInvoiceAdvanceUsage(db, targetInvoiceRecordId, sumaBani);
+    const remainingByPortal =
+      portalRemaining > usage.totalCoveredBani ? portalRemaining - usage.totalCoveredBani : 0n;
+    const netToPay =
+      remainingByPortal < usage.remainingEligibleBani
+        ? remainingByPortal
+        : usage.remainingEligibleBani;
 
     return {
       invRow,
@@ -2617,6 +3021,30 @@ export class LedgerStore implements ILedgerStore {
       if (activeTransfer) {
         throw new Error(
           `Nu poți anula alocarea din avans deoarece există deja un transfer bancar activ sau confirmat (${asString(activeTransfer.status)}) pe această factură.`
+        );
+      }
+
+      const alloc = mapAdvanceAllocationRow(allocRow);
+      const activeRecons = this.loadActiveReconciliationsForSource(db, alloc.advanceSourceId);
+      const activeCheckpoint = pickActiveAdvanceCheckpoint(activeRecons);
+      const includedInAnchor = isAllocationIncludedInAnchor(alloc, activeCheckpoint);
+      const invRow = db
+        .prepare('SELECT is_paid, documents_blob_id FROM invoices_cache WHERE id = ?')
+        .get(alloc.targetInvoiceRecordId) as SqlRow | undefined;
+      const undoLock = getAllocationUndoLockReason(
+        alloc,
+        invRow
+          ? {
+              isPaid: asNumber(invRow.is_paid, 0) !== 0,
+              documentsBlobId: asNullableString(invRow.documents_blob_id)
+            }
+          : null,
+        { includedInAnchor }
+      );
+      if (undoLock.locked) {
+        throw new Error(
+          undoLock.messageRo ||
+            'Această alocare nu poate fi anulată simplu. Folosește „Confirmă sold” / „Actualizează soldul” pentru o reconciliere explicită cu istoric.'
         );
       }
 
@@ -3791,10 +4219,10 @@ export class LedgerStore implements ILedgerStore {
         if (Array.isArray(payload.advanceSources) && payload.advanceSources.length > 0) {
           const insertAdvSourceStmt = db.prepare(
             `INSERT OR IGNORE INTO advance_sources (
-               id, portal_account_id, consumption_id, location_name, provider_name,
+               id, portal_account_id, consumption_id, location_name, provider_name, provider_cif,
                source_kind, source_invoice_record_id, source_invoice_number, source_transfer_id,
                initial_amount_bani, note, status, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           for (const s of payload.advanceSources) {
             if (!s?.id || !s.portalAccountId || !s.consumptionId) continue;
@@ -3815,6 +4243,7 @@ export class LedgerStore implements ILedgerStore {
               s.consumptionId,
               s.locationName || s.consumptionId,
               s.providerName ?? '',
+              s.providerCif?.trim().slice(0, 40) || null,
               s.sourceKind === 'invoice_paid' ? 'invoice_paid' : 'manual_credit',
               s.sourceInvoiceRecordId ?? null,
               s.sourceInvoiceNumber ?? '',
@@ -3896,8 +4325,8 @@ export class LedgerStore implements ILedgerStore {
                id, advance_source_id, target_invoice_record_id, portal_account_id,
                consumption_id, target_invoice_id, target_invoice_number, target_provider_name,
                target_issue_date, allocated_bani, status, note, created_at, reversed_at,
-               portal_blob_id, portal_verified_at, portal_proof_rel_path
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               portal_blob_id, portal_verified_at, portal_proof_rel_path, portal_upload_state
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           for (const a of payload.advanceAllocations) {
             if (!a?.id || !a.advanceSourceId || !a.targetInvoiceRecordId) continue;
@@ -3966,6 +4395,12 @@ export class LedgerStore implements ILedgerStore {
               !a.portalProofRelPath.startsWith('/')
                 ? a.portalProofRelPath
                 : null;
+            const safeUploadState =
+              a.portalUploadState === 'confirmed' || a.portalUploadState === 'pending_uncertain'
+                ? a.portalUploadState
+                : a.portalVerifiedAt || a.portalBlobId
+                  ? 'confirmed'
+                  : null;
             insertAdvAllocStmt.run(
               a.id,
               a.advanceSourceId,
@@ -3983,8 +4418,84 @@ export class LedgerStore implements ILedgerStore {
               a.reversedAt ?? null,
               a.portalBlobId ?? null,
               a.portalVerifiedAt ?? null,
-              safeProofRel
+              safeProofRel,
+              safeUploadState
             );
+          }
+        }
+
+        // Non-destructive post-merge audit: flag any contradictory advance records for review
+        // (never destructively rewrite or delete pre-existing historical rows).
+        if (
+          (Array.isArray(payload.advanceAllocations) && payload.advanceAllocations.length > 0) ||
+          (Array.isArray(payload.advanceReconciliations) &&
+            payload.advanceReconciliations.length > 0)
+        ) {
+          const touchedInvIds = new Set<string>();
+          const invNumFallback = new Map<string, string>();
+          for (const a of payload.advanceAllocations ?? []) {
+            if (a?.targetInvoiceRecordId) {
+              touchedInvIds.add(a.targetInvoiceRecordId);
+              if (a.targetInvoiceNumber) {
+                invNumFallback.set(a.targetInvoiceRecordId, a.targetInvoiceNumber);
+              }
+            }
+          }
+          for (const r of payload.advanceReconciliations ?? []) {
+            if (r?.linkedInvoiceRecordId) {
+              touchedInvIds.add(r.linkedInvoiceRecordId);
+            }
+          }
+          for (const invId of touchedInvIds) {
+            const invRow = db
+              .prepare('SELECT invoice_number, suma_bani FROM invoices_cache WHERE id = ?')
+              .get(invId) as SqlRow | undefined;
+            const grossBani = invRow ? BigInt(asString(invRow.suma_bani, '0')) : 0n;
+            const usage = this.loadInvoiceAdvanceUsage(
+              db,
+              invId,
+              grossBani > 0n ? grossBani : 0n
+            );
+            const hasGrossOverflow = grossBani > 0n && usage.totalCoveredBani > grossBani;
+            const hasUnverifiedMixedCoverage =
+              grossBani === 0n &&
+              usage.activeAllocatedBani > 0n &&
+              usage.linkedAdjustmentBani > 0n;
+            if (usage.sameSourceOverlap || hasGrossOverflow || hasUnverifiedMixedCoverage) {
+              const label =
+                (invRow ? asString(invRow.invoice_number) : '') ||
+                invNumFallback.get(invId) ||
+                invId;
+              warnings.push(
+                `Conflict posibil de dublă scădere din avans pe factura ${label} (alocări ${formatRon(usage.activeAllocatedBani)} + ajustări legate ${formatRon(usage.linkedAdjustmentBani)}). Rândurile istorice au fost păstrate intacte — verifică și reconciliază explicit.`
+              );
+            }
+          }
+
+          for (const a of payload.advanceAllocations ?? []) {
+            if (!a?.id || a.status !== 'active') continue;
+            const srcRow = db
+              .prepare('SELECT provider_name, provider_cif FROM advance_sources WHERE id = ?')
+              .get(a.advanceSourceId) as SqlRow | undefined;
+            if (!srcRow) continue;
+            const invRow = db
+              .prepare('SELECT provider_name, cif FROM invoices_cache WHERE id = ?')
+              .get(a.targetInvoiceRecordId) as SqlRow | undefined;
+            const match = doesAdvanceSourceMatchProvider(
+              {
+                providerName: asString(srcRow.provider_name),
+                providerCif: asNullableString(srcRow.provider_cif)
+              },
+              {
+                providerName: invRow ? asString(invRow.provider_name) : a.targetProviderName,
+                providerCif: invRow ? asNullableString(invRow.cif) : null
+              }
+            );
+            if (!match.matches) {
+              warnings.push(
+                `Atenție: alocarea istorică din avans pentru factura ${a.targetInvoiceNumber || a.targetInvoiceRecordId} are furnizor diferit față de sursa ${a.advanceSourceId}. Rândul istoric a fost păstrat intact pentru verificare manuală.`
+              );
+            }
           }
         }
       }

@@ -5,6 +5,7 @@
  * History, and Settings WITHOUT ever touching real bank/portal IPCs.
  */
 
+import { getInvoiceAdvanceCoveredBani, getInvoiceNetToPayBani } from '@shared/advance';
 import { MUNTENIA_CONFERENCE_BENEFICIARY, MUNTENIA_CONFERENCE_IBAN } from '@shared/iban';
 import { baniToString, formatRon, stringToBani } from '@shared/money';
 import { buildPaymentReference, DEFAULT_TEMPLATES, renderTemplate } from '@shared/templates';
@@ -28,11 +29,14 @@ import type {
   StatementCsvImportPreview
 } from '@shared/types';
 
-/** Tiny crisp SVG data-URI mimicking a BCR George mobile raster PDF page 1 preview. */
-export const DEMO_RASTER_PREVIEW_DATA_URL =
-  'data:image/svg+xml;charset=utf-8,' +
-  encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="300" viewBox="0 0 520 300">
+function buildDemoRasterPreviewDataUrl(amountLabel: string, breakdownLabel?: string): string {
+  const breakdownSvg = breakdownLabel
+    ? `<text x="24" y="241" fill="#0071e3" font-family="-apple-system,sans-serif" font-size="11">${breakdownLabel}</text>`
+    : '';
+  return (
+    'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="300" viewBox="0 0 520 300">
       <rect width="520" height="300" rx="10" fill="#ffffff" stroke="#d2d2d7"/>
       <rect x="0" y="0" width="520" height="52" rx="10" fill="#004a99"/>
       <text x="24" y="33" fill="#ffffff" font-family="-apple-system,sans-serif" font-size="17" font-weight="600">BCR George · Dovadă tranzacție (exemplu mobil)</text>
@@ -41,13 +45,19 @@ export const DEMO_RASTER_PREVIEW_DATA_URL =
       <text x="24" y="142" fill="#6e6e73" font-family="-apple-system,sans-serif" font-size="12">IBAN Destinatar</text>
       <text x="24" y="162" fill="#1d1d1f" font-family="monospace" font-size="13">RO98 RNCB 0074 0292 3624 0001</text>
       <text x="24" y="198" fill="#6e6e73" font-family="-apple-system,sans-serif" font-size="12">Sumă achitată</text>
-      <text x="24" y="222" fill="#1f8a4c" font-family="-apple-system,sans-serif" font-size="22" font-weight="700">248,50 RON</text>
+      <text x="24" y="222" fill="#1f8a4c" font-family="-apple-system,sans-serif" font-size="22" font-weight="700">${amountLabel}</text>
+      ${breakdownSvg}
       <text x="260" y="198" fill="#6e6e73" font-family="-apple-system,sans-serif" font-size="12">Stare tranzacție</text>
       <text x="260" y="220" fill="#1d1d1f" font-family="-apple-system,sans-serif" font-size="14" font-weight="600">Transmis · Plată instant</text>
       <line x1="24" y1="250" x2="496" y2="250" stroke="#e5e5ea"/>
       <text x="24" y="274" fill="#86868b" font-family="-apple-system,sans-serif" font-size="11">Imagine PDF fără strat de text — previzualizare demonstrativă</text>
     </svg>`
+    )
   );
+}
+
+/** Tiny crisp SVG data-URI mimicking a BCR George mobile raster PDF page 1 preview. */
+export const DEMO_RASTER_PREVIEW_DATA_URL = buildDemoRasterPreviewDataUrl('248,50 RON');
 
 export interface DemoStateBundle {
   snapshot: DashboardSnapshot;
@@ -1985,6 +1995,15 @@ export function buildDemoManualInspection(
   invoice: InvoiceRecord,
   variant: 'valid' | 'raster' | 'contradiction'
 ): ManualPdfInspection {
+  const advanceCovered = getInvoiceAdvanceCoveredBani(invoice);
+  const netToPay = getInvoiceNetToPayBani(invoice);
+  const isPartialAdvance = advanceCovered > 0n && netToPay > 0n;
+  const displayAmountBani = isPartialAdvance ? netToPay.toString(10) : invoice.remainingBani;
+  const displayAmountLabel = formatRon(displayAmountBani);
+  const breakdownLabel = isPartialAdvance
+    ? `din ${formatRon(invoice.remainingBani)} · ${formatRon(advanceCovered)} acoperit din avans`
+    : undefined;
+
   if (variant === 'valid') {
     return {
       sourcePath: `/Users/demo/Downloads/Dovada_George_${invoice.invoiceNumber}.pdf`,
@@ -1994,11 +2013,11 @@ export function buildDemoManualInspection(
       wasDownscaled: false,
       downscaledPath: null,
       hasTextLayer: true,
-      extractedTextSample: `Confirmare plata instant · Catre BISERICA ADVENTISTA ZIUA SAPTEA CM · ${formatRon(invoice.remainingBani)} · ${invoice.invoiceNumber}`,
+      extractedTextSample: `Confirmare plata instant · Catre BISERICA ADVENTISTA ZIUA SAPTEA CM · ${displayAmountLabel} · ${invoice.invoiceNumber}${breakdownLabel ? ` (${breakdownLabel})` : ''}`,
       matchesAmount: true,
       matchesInvoiceNumber: true,
       matchesIban: true,
-      detectedAmountHint: formatRon(invoice.remainingBani),
+      detectedAmountHint: displayAmountLabel,
       contradictions: [],
       previewDataUrl: null,
       requiresVisualConfirmation: false
@@ -2019,7 +2038,9 @@ export function buildDemoManualInspection(
       matchesIban: null,
       detectedAmountHint: null,
       contradictions: [],
-      previewDataUrl: DEMO_RASTER_PREVIEW_DATA_URL,
+      previewDataUrl: isPartialAdvance
+        ? buildDemoRasterPreviewDataUrl(displayAmountLabel, breakdownLabel)
+        : DEMO_RASTER_PREVIEW_DATA_URL,
       requiresVisualConfirmation: true
     };
   }
@@ -2037,7 +2058,9 @@ export function buildDemoManualInspection(
     matchesIban: true,
     detectedAmountHint: '912,00 RON',
     contradictions: [
-      `Suma găsită în fișier (912,00 RON) nu corespunde cu suma facturii selectate (${formatRon(invoice.remainingBani)}).`,
+      isPartialAdvance
+        ? `Suma găsită în fișier (912,00 RON) nu corespunde cu suma de transferat (${displayAmountLabel}, din ${formatRon(invoice.remainingBani)} · ${formatRon(advanceCovered)} acoperit din avans).`
+        : `Suma găsită în fișier (912,00 RON) nu corespunde cu suma facturii selectate (${displayAmountLabel}).`,
       `Numărul facturii (${invoice.invoiceNumber}) nu apare în textul dovezii selectate.`
     ],
     previewDataUrl: null,
@@ -2049,7 +2072,7 @@ export function buildDemoDiagnostics(): DiagnosticReport {
   const now = new Date().toISOString();
   return {
     generatedAt: now,
-    appVersion: '0.6.0',
+    appVersion: '0.6.1-beta.1',
     platform: 'demo',
     arch: 'arm64',
     electronVersion: '37.10.3',

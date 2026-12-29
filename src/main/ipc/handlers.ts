@@ -57,7 +57,8 @@ import {
   UpdateAdvanceSourceSchema,
   UpdateLocationConfigSchema,
   UpdateSettingsSchema,
-  UploadAdvancePortalProofSchema
+  UploadAdvancePortalProofSchema,
+  VerifyAdvancePortalProofSchema
 } from '../../shared/ipc-contracts';
 import { getInvoiceNetToPayBani } from '../../shared/advance';
 import { baniToString, stringToBani } from '../../shared/money';
@@ -1836,6 +1837,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
       consumptionId: input.consumptionId,
       locationName: input.locationName,
       providerName: input.providerName,
+      allowAnyProvider: input.allowAnyProvider,
       sourceKind: input.sourceKind,
       sourceInvoiceRecordId: input.sourceInvoiceRecordId,
       sourceInvoiceNumber: input.sourceInvoiceNumber,
@@ -1854,7 +1856,12 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     if (!deps.ledger.updateAdvanceSource) {
       throw new Error('Evidența avansurilor nu este disponibilă în această versiune.');
     }
-    const updated = deps.ledger.updateAdvanceSource(input);
+    const updated = deps.ledger.updateAdvanceSource({
+      advanceSourceId: input.advanceSourceId,
+      providerName: input.providerName,
+      allowAnyProvider: input.allowAnyProvider,
+      note: input.note
+    });
     sendDashboardUpdated(buildDashboardSnapshot(deps));
     return updated;
   });
@@ -2025,6 +2032,19 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     const input = UploadAdvancePortalProofSchema.parse(raw);
     const inv = deps.ledger.getInvoiceByRecordId(input.invoiceRecordId);
     const result = await deps.orchestrator.uploadAdvanceProofToPortal(input);
+    if (inv) {
+      pushSnapshotAndSilentSync(inv.portalAccountId);
+    } else {
+      sendDashboardUpdated(buildDashboardSnapshot(deps));
+    }
+    return result;
+  });
+
+  handle(IPC_CHANNELS.advanceVerifyPortalProof, async (raw) => {
+    assertIdle();
+    const input = VerifyAdvancePortalProofSchema.parse(raw);
+    const inv = deps.ledger.getInvoiceByRecordId(input.invoiceRecordId);
+    const result = await deps.orchestrator.verifyAdvancePortalProof(input.invoiceRecordId);
     if (inv) {
       pushSnapshotAndSilentSync(inv.portalAccountId);
     } else {

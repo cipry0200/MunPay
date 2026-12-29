@@ -60,8 +60,8 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
     location?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
   const advanceCovered = getInvoiceAdvanceCoveredBani(invoice);
   const netToPay = getInvoiceNetToPayBani(invoice);
-  const displayAmountBani =
-    advanceCovered > 0n && netToPay > 0n ? netToPay.toString(10) : invoice.remainingBani;
+  const isPartialAdvance = advanceCovered > 0n && netToPay > 0n;
+  const displayAmountBani = isPartialAdvance ? netToPay.toString(10) : invoice.remainingBani;
   const hasContradictions = (inspection?.contradictions.length ?? 0) > 0;
   const exceedsPortal4Mb =
     inspection !== null && !inspection.wasDownscaled && inspection.sizeBytes > 4_194_304;
@@ -94,9 +94,9 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
             <div className="num" style={{ fontSize: 20, fontWeight: 700 }}>
               {formatRon(displayAmountBani)}
             </div>
-            {advanceCovered > 0n && netToPay > 0n ? (
+            {isPartialAdvance ? (
               <div className="num" style={{ fontSize: 11.5, color: 'var(--accent)', marginTop: 2 }}>
-                din {formatRon(invoice.remainingBani)} · {formatRon(advanceCovered)} avans
+                din {formatRon(invoice.remainingBani)} · {formatRon(advanceCovered)} acoperit din avans
               </div>
             ) : null}
           </div>
@@ -247,8 +247,19 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
                     style={{ marginTop: 2 }}
                   />
                   <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-                    Am verificat personal fișierul și confirm că este dovada corectă pentru factura{' '}
-                    <strong>{invoice.invoiceNumber}</strong> ({formatRon(invoice.remainingBani)}).
+                    Am verificat personal fișierul și confirm dovada transferului de{' '}
+                    <strong className="num">{formatRon(displayAmountBani)}</strong> pentru factura{' '}
+                    <strong>{invoice.invoiceNumber}</strong>
+                    {isPartialAdvance ? (
+                      <>
+                        {' '}
+                        <span style={{ color: 'var(--text-secondary)', fontWeight: 400 }}>
+                          (din <span className="num">{formatRon(invoice.remainingBani)}</span> ·{' '}
+                          <span className="num">{formatRon(advanceCovered)}</span> acoperit din avans)
+                        </span>
+                      </>
+                    ) : null}
+                    .
                   </span>
                 </label>
               </div>
@@ -301,10 +312,19 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
                   style={{ marginTop: 2 }}
                 />
                 <span style={{ fontSize: 13 }}>
-                  Confirm că această dovadă corespunde facturii{' '}
-                  <strong>{invoice.invoiceNumber}</strong> de{' '}
-                  <strong className="num">{formatRon(invoice.remainingBani)}</strong> pentru{' '}
-                  <strong>{invoice.locationName}</strong>.
+                  Confirm dovada transferului de{' '}
+                  <strong className="num">{formatRon(displayAmountBani)}</strong> pentru factura{' '}
+                  <strong>{invoice.invoiceNumber}</strong>
+                  {isPartialAdvance ? (
+                    <>
+                      {' '}
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        (din <span className="num">{formatRon(invoice.remainingBani)}</span> ·{' '}
+                        <span className="num">{formatRon(advanceCovered)}</span> acoperit din avans)
+                      </span>
+                    </>
+                  ) : null}{' '}
+                  pentru <strong>{invoice.locationName}</strong>.
                 </span>
               </label>
             </div>
@@ -349,7 +369,17 @@ export const ManualPdfPreview: React.FC<ManualPdfPreviewProps> = ({
                 Dovada este deja încărcată pe portal?
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                Poți sări peste încărcare și să trimiți direct dovada către casier.
+                {isPartialAdvance ? (
+                  <>
+                    Poți sări peste încărcare și să trimiți direct dovada transferului de{' '}
+                    <strong className="num">{formatRon(displayAmountBani)}</strong> (din{' '}
+                    <span className="num">{formatRon(invoice.remainingBani)}</span> ·{' '}
+                    <span className="num">{formatRon(advanceCovered)}</span> acoperit din avans)
+                    către casier.
+                  </>
+                ) : (
+                  'Poți sări peste încărcare și să trimiți direct dovada către casier.'
+                )}
               </div>
             </div>
             <button

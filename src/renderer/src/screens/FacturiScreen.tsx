@@ -56,9 +56,18 @@ import type {
   PortalAccount,
   ReconciliationItem,
   SyncProgressEvent,
-  TransferStatus
+  TransferStatus,
+  VerifyAdvancePortalProofResult
 } from '@shared/types';
 import { ReconcileBanner } from '@renderer/src/components/ReconcileBanner';
+import {
+  AdvanceSummaryStrip,
+  PendingPortalProofsPanel
+} from '@renderer/src/components/FacturiAdvancePanels';
+import {
+  classifyAdvanceStripSources,
+  isAdvanceFullyCoveredMissingPortalProof
+} from '@renderer/src/utils/advance-helpers';
 import {
   extractInvoiceMonthKey,
   extractInvoiceYear,
@@ -158,13 +167,30 @@ function getActiveTransferPill(
   }
 }
 
-function isEligiblePayableInvoice(inv: InvoiceRecord): boolean {
+const NON_ACTIONABLE_ATTENTION_CLASSIFICATIONS = new Set<InvoiceRecord['classification']>([
+  'PAYABLE',
+  'PAID',
+  'CREDIT_OR_ZERO',
+  'OFFSETTING_PAIR',
+  'BLOCKED_RULE'
+]);
+
+const NON_DEBT_DUE_BADGE_CLASSIFICATIONS = new Set<InvoiceRecord['classification']>([
+  'PAID',
+  'CREDIT_OR_ZERO',
+  'OFFSETTING_PAIR',
+  'BLOCKED_RULE'
+]);
+
+export function isEligiblePayableInvoice(inv: InvoiceRecord): boolean {
   return (
     inv.classification === 'PAYABLE' &&
     !inv.isPaid &&
     !inv.activeTransferId &&
     !inv.isHidden &&
     !inv.advanceOverAllocated &&
+    !inv.advanceDoubleCountingConflict &&
+    inv.advancePortalUploadState !== 'pending_uncertain' &&
     getInvoiceNetToPayBani(inv) > 0n
   );
 }
@@ -173,16 +199,35 @@ function isActiveLockedTransfer(inv: InvoiceRecord): boolean {
   return Boolean(inv.activeTransferId && inv.activeTransferStatus !== 'COMPLETED');
 }
 
-function isAttentionInvoice(inv: InvoiceRecord): boolean {
+export function isAttentionInvoice(inv: InvoiceRecord): boolean {
   if (inv.isHidden) return false;
-  if (isEligiblePayableInvoice(inv)) return false;
-  if (isInvoiceFullyCoveredByAdvance(inv)) return false;
-  return (
+  if (
     Boolean(inv.advanceOverAllocated) ||
     Boolean(inv.advancePortalPaidConflict) ||
-    isActiveLockedTransfer(inv) ||
-    (inv.classification !== 'PAYABLE' && inv.classification !== 'PAID')
-  );
+    Boolean(inv.advanceDoubleCountingConflict) ||
+    inv.advancePortalUploadState === 'pending_uncertain' ||
+    isActiveLockedTransfer(inv)
+  ) {
+    return true;
+  }
+  if (isEligiblePayableInvoice(inv)) return false;
+  if (isInvoiceFullyCoveredByAdvance(inv)) return false;
+  return !NON_ACTIONABLE_ATTENTION_CLASSIFICATIONS.has(inv.classification);
+}
+
+export function shouldShowDueDateBadge(inv: InvoiceRecord): boolean {
+  if (inv.isHidden) return false;
+  if (
+    inv.isPaid ||
+    inv.classification === 'PAID' ||
+    inv.activeTransferStatus === 'COMPLETED'
+  ) {
+    return false;
+  }
+  if (NON_DEBT_DUE_BADGE_CLASSIFICATIONS.has(inv.classification)) return false;
+  if (isInvoiceFullyCoveredByAdvance(inv)) return false;
+  if (getInvoiceNetToPayBani(inv) <= 0n) return false;
+  return Boolean(inv.dueDate);
 }
 
 interface FacturiScreenProps {
@@ -202,11 +247,16 @@ interface FacturiScreenProps {
   onOpenAdvanceAllocateBatch?: (invoices: InvoiceRecord[]) => void;
   onOpenAdvanceCreateSource?: (invoice: InvoiceRecord) => void;
   onOpenAdvanceUploadProof?: (invoice: InvoiceRecord) => void;
+  onVerifyAdvancePortalProof?: (
+    invoice: InvoiceRecord
+  ) => Promise<VerifyAdvancePortalProofResult | void>;
   onOpenAdvanceManageLocation?: (input: {
     portalAccountId: string;
     consumptionId: string;
     locationName: string;
+    focusSourceId?: string;
   }) => void;
+  initialFilter?: InvoiceFilter;
   invoicesGroupBy?: 'churches' | 'months';
   onChangeInvoicesGroupBy?: (mode: 'churches' | 'months') => void;
   locationOrder?: string[];
@@ -268,7 +318,9 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   onOpenAdvanceAllocateBatch,
   onOpenAdvanceCreateSource,
   onOpenAdvanceUploadProof,
+  onVerifyAdvancePortalProof,
   onOpenAdvanceManageLocation,
+  initialFilter,
   invoicesGroupBy,
   onChangeInvoicesGroupBy,
   locationOrder,
@@ -287,7 +339,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   selectionClearToken,
   onEnterDemoMode
 }) => {
-  const [filter, setFilter] = useState<InvoiceFilter>('payable');
+  const [filter, setFilter] = useState<InvoiceFilter>(initialFilter ?? 'payable');
   const [grouping, setGrouping] = useState<GroupingMode>(invoicesGroupBy ?? 'churches');
   const [yearFilter, setYearFilter] = useState<string>('all');
   const [expandedPriorYears, setExpandedPriorYears] = useState<Set<string>>(() => new Set());
@@ -312,6 +364,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   const [openMenu, setOpenMenu] = useState<{
     invoice: InvoiceRecord;
     anchorRect: DOMRect;
+    triggerEl: HTMLButtonElement | null;
     canSelect: boolean;
     canRequestCashier: boolean;
     isHideLocked: boolean;
@@ -319,6 +372,8 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     canAllocateAdvance: boolean;
     canUseAsAdvanceSource: boolean;
   } | null>(null);
+  const [openMenuMore, setOpenMenuMore] = useState(false);
+  const [secondaryAlertsExpanded, setSecondaryAlertsExpanded] = useState(false);
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
   const [linesStateById, setLinesStateById] = useState<Record<string, InvoiceLinesState>>({});
   const linesReqSeqRef = useRef<Map<string, number>>(new Map());
@@ -427,19 +482,28 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
 
   useEffect(() => {
     if (!openMenu && !openChurchMenu) return;
-    const closeMenu = () => {
+    const closeMenu = (restoreFocus = false) => {
+      const trigger = restoreFocus ? openMenu?.triggerEl ?? null : null;
       setOpenMenu(null);
+      setOpenMenuMore(false);
       setOpenChurchMenu(null);
+      if (trigger) {
+        trigger.focus();
+      }
     };
+    const onScrollOrResize = () => closeMenu(false);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeMenu();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMenu(true);
+      }
     };
-    window.addEventListener('scroll', closeMenu, true);
-    window.addEventListener('resize', closeMenu);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('scroll', closeMenu, true);
-      window.removeEventListener('resize', closeMenu);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [openMenu, openChurchMenu]);
@@ -460,41 +524,25 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     return map;
   }, [snapshot.portalAccounts]);
 
-  const activeAdvanceSourcesStrip = useMemo(() => {
-    const sources = snapshot.advanceSources ?? [];
-    return sources
-      .filter(
-        (s) =>
-          s.status === 'active' &&
-          (snapshot.portalAccounts.length === 0 || accountById.has(s.portalAccountId))
-      )
-      .map((s) => {
-        const remaining = stringToBani(s.remainingBani);
-        const anchor = stringToBani(s.anchorBalanceBani ?? s.initialAmountBani);
-        const isExhausted = remaining === 0n;
-        let isLow = !isExhausted && anchor > 0n && remaining * 5n < anchor;
-        if (!isExhausted && !isLow) {
-          const sProv = s.providerName.trim().toLowerCase();
-          const matchingUnpaid = snapshot.invoices
-            .filter(
-              (inv) =>
-                !inv.isHidden &&
-                !inv.isPaid &&
-                !inv.activeTransferId &&
-                inv.portalAccountId === s.portalAccountId &&
-                inv.consumptionId === s.consumptionId &&
-                getInvoiceNetToPayBani(inv) > 0n &&
-                (!sProv || inv.providerName.trim().toLowerCase() === sProv)
-            )
-            .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
-          const oldest = matchingUnpaid[0];
-          if (oldest && remaining < getInvoiceNetToPayBani(oldest)) {
-            isLow = true;
-          }
-        }
-        return { source: s, isExhausted, isLow };
-      });
-  }, [snapshot.advanceSources, snapshot.portalAccounts.length, snapshot.invoices, accountById]);
+  const allowedPortalAccountIds = useMemo(() => {
+    if (snapshot.portalAccounts.length === 0) return undefined;
+    return new Set(snapshot.portalAccounts.map((a) => a.id));
+  }, [snapshot.portalAccounts]);
+
+  const advanceStripItems = useMemo(
+    () =>
+      classifyAdvanceStripSources(
+        snapshot.advanceSources ?? [],
+        snapshot.invoices,
+        allowedPortalAccountIds
+      ),
+    [snapshot.advanceSources, snapshot.invoices, allowedPortalAccountIds]
+  );
+
+  const pendingPortalProofInvoices = useMemo(
+    () => snapshot.invoices.filter((inv) => isAdvanceFullyCoveredMissingPortalProof(inv)),
+    [snapshot.invoices]
+  );
 
   const locationOrderIndex = useMemo(() => {
     const map = new Map<string, number>();
@@ -813,9 +861,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   }
 
   function toggleSelectGroup(groupInvoices: InvoiceRecord[]) {
-    const eligible = groupInvoices.filter(
-      (i) => i.classification === 'PAYABLE' && !i.isPaid && !i.activeTransferId
-    );
+    const eligible = groupInvoices.filter(isEligiblePayableInvoice);
     if (eligible.length === 0) return;
     const allSelected = eligible.every((i) => selectedIds.has(i.id));
     setSelectedIds((prev) => {
@@ -1084,7 +1130,12 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     const advanceCovered = getInvoiceAdvanceCoveredBani(inv);
     const isFullAdvance = isInvoiceFullyCoveredByAdvance(inv);
     const isPartialAdvance = isInvoicePartiallyCoveredByAdvance(inv);
-    const hasAdvanceConflict = Boolean(inv.advanceOverAllocated || inv.advancePortalPaidConflict);
+    const hasAdvanceConflict = Boolean(
+      inv.advanceOverAllocated ||
+        inv.advancePortalPaidConflict ||
+        inv.advanceDoubleCountingConflict ||
+        inv.advancePortalUploadState === 'pending_uncertain'
+    );
     const netToPayBani = getInvoiceNetToPayBani(inv);
     const badge = getInvoiceClassificationMeta(inv.classification);
     const displayAmountBani = isPaidRow
@@ -1103,7 +1154,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     const isPersonalLocation =
       loc?.rule === 'PERSONAL_NO_CASHIER' || portalAccount?.kind === 'personal';
     const dueBadge =
-      !isPaidRow && !isFullAdvance && !inv.isHidden && inv.dueDate
+      shouldShowDueDateBadge(inv) && inv.dueDate
         ? getRelativeDueDateBadge(inv.dueDate, renderNow)
         : null;
     const consumptionAnomaly =
@@ -1314,7 +1365,9 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 aria-expanded={openMenu?.invoice.id === inv.id}
                 onClick={(e) => {
                   e.stopPropagation();
-                  const rect = e.currentTarget.getBoundingClientRect();
+                  const triggerEl = e.currentTarget;
+                  const rect = triggerEl.getBoundingClientRect();
+                  setOpenMenuMore(false);
                   setOpenMenu((cur) => {
                     if (cur?.invoice.id === inv.id) return null;
                     const reqEligibility = evaluateCashierRequestEligibility(
@@ -1349,6 +1402,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                     return {
                       invoice: inv,
                       anchorRect: rect,
+                      triggerEl,
                       canSelect,
                       canRequestCashier: Boolean(
                         onRequestCashierAmount && !isPersonalLocation && reqEligibility.eligible
@@ -1378,8 +1432,8 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               </div>
             </div>
 
-            {/* Advance allocation summary strip (when allocated) */}
-            {advanceCovered > 0n ? (
+            {/* Advance allocation summary strip (when allocated or has conflict) */}
+            {advanceCovered > 0n || hasAdvanceConflict ? (
               <div className="advance-drawer-strip">
                 <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
                   <Wallet size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
@@ -1388,16 +1442,32 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                     <strong className="num" style={{ color: 'var(--accent)' }}>
                       {formatRon(advanceCovered)}
                     </strong>
-                    {inv.advanceOverAllocated
-                      ? ' · Atenție: depășește restul raportat de portal!'
-                      : inv.advancePortalPaidConflict
-                        ? ' · Atenție: portalul arată factura ca achitată — verifică alocarea.'
-                        : netToPayBani > 0n
-                          ? ` · Rest de plată: ${formatRon(netToPayBani)}`
-                          : ' · Acoperită integral'}
+                    {inv.advanceDoubleCountingConflict
+                      ? ' · Atenție: consum înregistrat de două ori în avans — verifică fișa avansului.'
+                      : inv.advancePortalUploadState === 'pending_uncertain'
+                        ? ' · Atenție: încărcarea dovezii pe portal a rămas neconfirmată — verifică pe portal.'
+                        : inv.advanceOverAllocated
+                          ? ' · Atenție: depășește restul raportat de portal!'
+                          : inv.advancePortalPaidConflict
+                            ? ' · Atenție: portalul arată factura ca achitată — verifică alocarea.'
+                            : netToPayBani > 0n
+                              ? ` · Rest de plată: ${formatRon(netToPayBani)}`
+                              : ' · Acoperită integral'}
                   </span>
                 </div>
                 <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  {inv.advancePortalUploadState === 'pending_uncertain' &&
+                  onVerifyAdvancePortalProof ? (
+                    <button
+                      type="button"
+                      className="btn btn-amber btn-sm"
+                      title="Verifică doar pe portal dacă dovada a ajuns, fără plată nouă"
+                      onClick={() => void onVerifyAdvancePortalProof(inv)}
+                    >
+                      <RefreshCw size={13} />
+                      Verifică pe portal
+                    </button>
+                  ) : null}
                   {isFullAdvance &&
                   !isPaidRow &&
                   !inv.activeTransferId &&
@@ -1666,91 +1736,222 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
     <div
       className="screen-scroll"
       onClick={() => {
-        if (openMenu) setOpenMenu(null);
+        if (openMenu) {
+          setOpenMenu(null);
+          setOpenMenuMore(false);
+        }
         if (openChurchMenu) setOpenChurchMenu(null);
       }}
     >
       <div className="screen-container">
-        {/* Imported Placeholder Account Reconnect Banner */}
-        {(snapshot.placeholderAccountsCount ?? 0) > 0 ? (
-          <div className="callout callout-amber">
-            <KeyRound size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
-            <div className="callout-body">
-              <div className="callout-title">
-                Cont importat din backup — reconectare necesară
-              </div>
-              <div className="callout-text">
-                Reconectează contul de pe muntenia.e-utilitati.ro din Setări înainte de
-                sincronizare. Toate bisericile, facturile și dovezile restaurate rămân legate și
-                intacte.
-              </div>
-              <div style={{ marginTop: 10 }}>
-                <button type="button" className="btn btn-amber btn-sm" onClick={onGoToSettings}>
-                  Reconectează în Setări
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
+        {/* Top Notifications: urgent bank alerts always visible; secondary alerts grouped compactly */}
+        {(() => {
+          const urgentBankItems = snapshot.attentionItems.filter(
+            (item) => item.status === 'UNKNOWN_PENDING_RECONCILE'
+          );
+          const nonUrgentReconcileItems = snapshot.attentionItems.filter(
+            (item) => item.status !== 'UNKNOWN_PENDING_RECONCILE'
+          );
 
-        {/* Post-Restore Mandatory Sync Banner */}
-        {snapshot.postRestoreSyncRequired ? (
-          <div className="callout callout-amber">
-            <AlertTriangle size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
-            <div className="callout-body">
-              <div className="callout-title">
-                Sincronizare necesară după restaurarea backup-ului
-              </div>
-              <div className="callout-text">
-                {snapshot.postRestoreSyncReasonRo ||
-                  'Pentru a preveni plățile duble după restaurare, inițierea plăților noi este oprită temporar până actualizăm starea facturilor de pe portalul e-utilitati.'}
-              </div>
-              <div style={{ marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-amber btn-sm"
-                  disabled={syncing}
-                  onClick={() => void onSync()}
-                >
-                  <RefreshCw size={13} className={syncing ? 'spin' : undefined} />
-                  {syncing ? 'Se actualizează…' : 'Actualizează facturile'}
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
+          const secondaryAlerts: Array<{
+            key: string;
+            chip: string;
+            content: React.ReactNode;
+          }> = [];
 
-        {/* Keychain Re-Auth Recovery Banner */}
-        {snapshot.needsKeychainReauth ? (
-          <div className="callout callout-amber">
-            <KeyRound size={19} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
-            <div className="callout-body">
-              <div className="callout-title">
-                Reconfirmare necesară după actualizarea aplicației
-              </div>
-              <div className="callout-text">
-                Toate bisericile, casierii și istoricul plăților sunt în siguranță. Introdu din nou
-                parola e-utilitati și codul George în Setări pentru a continua.
-              </div>
-              <div style={{ marginTop: 10 }}>
-                <button type="button" className="btn btn-amber btn-sm" onClick={onGoToSettings}>
-                  Deschide Setări
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
+          if ((snapshot.placeholderAccountsCount ?? 0) > 0) {
+            secondaryAlerts.push({
+              key: 'placeholder-reconnect',
+              chip: 'Reconectare cont',
+              content: (
+                <div className="callout callout-amber">
+                  <KeyRound size={18} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
+                  <div className="callout-body">
+                    <div className="callout-title">
+                      Cont importat din backup — reconectare necesară
+                    </div>
+                    <div className="callout-text">
+                      Reconectează contul de pe muntenia.e-utilitati.ro din Setări înainte de
+                      sincronizare. Toate bisericile, facturile și dovezile restaurate rămân legate
+                      și intacte.
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-amber btn-sm"
+                        onClick={onGoToSettings}
+                      >
+                        Reconectează în Setări
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            });
+          }
 
-        {/* Top Reconcile / Partial-Failure Banner */}
-        <ReconcileBanner
-          items={snapshot.attentionItems}
-          busyTransferId={busyTransferId}
-          onAutoReconcile={onAutoReconcile}
-          onResumePartial={onResumePartial}
-          onManualResolve={onManualResolve}
-          onPickProofFile={onPickProofFile}
-          isDemoMode={isDemoMode}
-        />
+          if (snapshot.postRestoreSyncRequired) {
+            secondaryAlerts.push({
+              key: 'post-restore-sync',
+              chip: 'Sincronizare backup',
+              content: (
+                <div className="callout callout-amber">
+                  <AlertTriangle
+                    size={18}
+                    color="var(--amber)"
+                    style={{ marginTop: 2, flexShrink: 0 }}
+                  />
+                  <div className="callout-body">
+                    <div className="callout-title">
+                      Sincronizare necesară după restaurarea backup-ului
+                    </div>
+                    <div className="callout-text">
+                      {snapshot.postRestoreSyncReasonRo ||
+                        'Pentru a preveni plățile duble după restaurare, inițierea plăților noi este oprită temporar până actualizăm starea facturilor de pe portalul e-utilitati.'}
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-amber btn-sm"
+                        disabled={syncing}
+                        onClick={() => void onSync()}
+                      >
+                        <RefreshCw size={13} className={syncing ? 'spin' : undefined} />
+                        {syncing ? 'Se actualizează…' : 'Actualizează facturile'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            });
+          }
+
+          if (snapshot.needsKeychainReauth) {
+            secondaryAlerts.push({
+              key: 'keychain-reauth',
+              chip: 'Reconfirmare parole',
+              content: (
+                <div className="callout callout-amber">
+                  <KeyRound size={18} color="var(--amber)" style={{ marginTop: 2, flexShrink: 0 }} />
+                  <div className="callout-body">
+                    <div className="callout-title">
+                      Reconfirmare necesară după actualizarea aplicației
+                    </div>
+                    <div className="callout-text">
+                      Toate bisericile, casierii și istoricul plăților sunt în siguranță. Introdu
+                      din nou parola e-utilitati și codul George în Setări pentru a continua.
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-amber btn-sm"
+                        onClick={onGoToSettings}
+                      >
+                        Deschide Setări
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            });
+          }
+
+          for (const item of nonUrgentReconcileItems) {
+            const chipLabel =
+              item.status === 'PARTIAL_FAILED_WHATSAPP'
+                ? 'De trimis la casier'
+                : item.status === 'PARTIAL_FAILED_PORTAL'
+                  ? 'Încărcare portal'
+                  : item.status === 'PARTIAL_FAILED_PDF'
+                    ? 'Dovadă PDF'
+                    : 'De reluat';
+            secondaryAlerts.push({
+              key: `reconcile-${item.transferId}`,
+              chip: chipLabel,
+              content: (
+                <ReconcileBanner
+                  items={[item]}
+                  busyTransferId={busyTransferId}
+                  onAutoReconcile={onAutoReconcile}
+                  onResumePartial={onResumePartial}
+                  onManualResolve={onManualResolve}
+                  onPickProofFile={onPickProofFile}
+                  isDemoMode={isDemoMode}
+                />
+              )
+            });
+          }
+
+          if (urgentBankItems.length === 0 && secondaryAlerts.length === 0) {
+            return null;
+          }
+
+          const shouldCollapseSecondary =
+            secondaryAlerts.length >= 2 ||
+            (urgentBankItems.length > 0 && secondaryAlerts.length >= 1);
+
+          return (
+            <div className="top-alerts-stack">
+              {urgentBankItems.length > 0 ? (
+                <ReconcileBanner
+                  items={urgentBankItems}
+                  busyTransferId={busyTransferId}
+                  onAutoReconcile={onAutoReconcile}
+                  onResumePartial={onResumePartial}
+                  onManualResolve={onManualResolve}
+                  onPickProofFile={onPickProofFile}
+                  isDemoMode={isDemoMode}
+                />
+              ) : null}
+
+              {secondaryAlerts.length > 0 ? (
+                shouldCollapseSecondary ? (
+                  <div className="top-alerts-group">
+                    <button
+                      type="button"
+                      className="top-alerts-summary"
+                      aria-expanded={secondaryAlertsExpanded}
+                      onClick={() => setSecondaryAlertsExpanded((prev) => !prev)}
+                    >
+                      <span className="top-alerts-summary-left">
+                        <AlertTriangle size={15} color="var(--amber)" style={{ flexShrink: 0 }} />
+                        <strong>
+                          Alte atenționări (<span className="num">{secondaryAlerts.length}</span>)
+                        </strong>
+                        <span className="top-alerts-chips">
+                          {secondaryAlerts.map((a) => (
+                            <span key={a.key} className="pill pill-amber">
+                              {a.chip}
+                            </span>
+                          ))}
+                        </span>
+                      </span>
+                      <span className="row" style={{ gap: 4, fontWeight: 600, color: 'var(--amber)' }}>
+                        <span>{secondaryAlertsExpanded ? 'Ascunde' : 'Arată'}</span>
+                        {secondaryAlertsExpanded ? (
+                          <ChevronDown size={14} />
+                        ) : (
+                          <ChevronRight size={14} />
+                        )}
+                      </span>
+                    </button>
+                    {secondaryAlertsExpanded ? (
+                      <div className="top-alerts-body">
+                        {secondaryAlerts.map((a) => (
+                          <React.Fragment key={a.key}>{a.content}</React.Fragment>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  secondaryAlerts.map((a) => (
+                    <React.Fragment key={a.key}>{a.content}</React.Fragment>
+                  ))
+                )
+              ) : null}
+            </div>
+          );
+        })()}
 
         {/* Hero Header */}
         <div className="page-header">
@@ -1772,6 +1973,17 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               <span>
                 Actualizat ANAF: <strong>{formatRoDateTime(snapshot.lastAnafSyncAt)}</strong>
               </span>
+              {snapshot.lastLocalSyncAt ? (
+                <>
+                  <span aria-hidden="true" style={{ color: 'var(--text-tertiary)' }}>
+                    ·
+                  </span>
+                  <span>
+                    Actualizat portal:{' '}
+                    <strong>{formatRoDateTime(snapshot.lastLocalSyncAt)}</strong>
+                  </span>
+                </>
+              ) : null}
               {!snapshot.allBalancesReconciled ? (
                 <span className="pill pill-amber">
                   <AlertTriangle size={12} /> Sold parțial neverificat
@@ -1797,51 +2009,41 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
         </div>
 
         {/* Permanent Top Advance Balance Strip */}
-        {activeAdvanceSourcesStrip.length > 0 ? (
-          <div
-            className="facturi-advance-strip"
-            role="region"
-            aria-label="Solduri avans disponibile"
-          >
-            {activeAdvanceSourcesStrip.map(({ source: s, isExhausted, isLow }) => (
-              <button
-                key={s.id}
-                type="button"
-                className={`facturi-advance-pill ${
-                  isExhausted ? 'is-exhausted' : isLow ? 'is-low' : ''
-                }`}
-                title={
-                  isExhausted
-                    ? 'Avans epuizat — deschide fișa pentru a confirma un nou tabel sau a-l arhiva'
-                    : isLow
-                      ? 'Sold redus — deschide fișa avansului'
-                      : 'Deschide fișa avansului'
-                }
-                onClick={() =>
-                  onOpenAdvanceManageLocation?.({
-                    portalAccountId: s.portalAccountId,
-                    consumptionId: s.consumptionId,
-                    locationName: s.locationName
-                  })
-                }
-              >
-                <Wallet size={13} />
-                <span className="facturi-advance-pill-text">
-                  Avans · {s.locationName}
-                  {s.providerName ? ` (${s.providerName})` : ''}:{' '}
-                  {isExhausted ? (
-                    <strong>epuizat</strong>
-                  ) : (
-                    <>
-                      <strong className="num">{formatRon(s.remainingBani)}</strong>
-                      {isLow ? ' · aproape epuizat' : ''}
-                    </>
-                  )}
-                </span>
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <AdvanceSummaryStrip
+          items={advanceStripItems}
+          onOpenSource={(target) => onOpenAdvanceManageLocation?.(target)}
+        />
+
+        {/* Pending Portal Proofs Panel — visible even when De plată (0) and De rezolvat (0) */}
+        <PendingPortalProofsPanel
+          invoices={snapshot.invoices}
+          onUploadProof={(inv) => onOpenAdvanceUploadProof?.(inv)}
+          onFocusInvoice={(inv) => {
+            const targetYear = extractInvoiceYear(inv.issueDate);
+            const targetMonthKey = extractInvoiceMonthKey(inv.issueDate);
+            setFilter('all');
+            setSearch('');
+            setYearFilter('all');
+            setCollapsedLatestYear(false);
+            setExpandedPriorYears((prev) => {
+              const next = new Set(prev);
+              next.add(targetYear);
+              return next;
+            });
+            const fullLimit = Math.max(MONTH_ROW_PAGE_SIZE, snapshot.invoices.length);
+            setMonthToggleOverrides((prev) => ({
+              ...prev,
+              [`m:all:${targetYear}:${targetMonthKey}`]: true,
+              [`c:all:${inv.portalAccountId}:${inv.consumptionId}:${targetMonthKey}`]: true
+            }));
+            setMonthRowLimits((prev) => ({
+              ...prev,
+              [`m:all:${targetYear}:${targetMonthKey}`]: fullLimit,
+              [`c:all:${inv.portalAccountId}:${inv.consumptionId}:${targetMonthKey}`]: fullLimit
+            }));
+            setHighlightedInvoiceId(inv.id);
+          }}
+        />
 
         {/* Calm 2-tier Toolbar: Status + Search, then Year Pills + Grouping Switch */}
         <div className="col" style={{ gap: 10 }}>
@@ -1869,7 +2071,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                   setFilter('attention');
                 }}
               >
-                Necesită verificare ({attentionOnlyCount})
+                De rezolvat ({attentionOnlyCount})
               </button>
               <button
                 type="button"
@@ -2103,13 +2305,29 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               </div>
               <h2 className="empty-title">
                 {filter === 'payable'
-                  ? 'Nu ai facturi neachitate de plată'
-                  : 'Nicio factură în acest filtru'}
+                  ? pendingPortalProofInvoices.length > 0
+                    ? 'Nu ai transferuri bancare de făcut acum'
+                    : 'Nu ai facturi neachitate de plată'
+                  : filter === 'attention'
+                    ? 'Nicio problemă de rezolvat'
+                    : 'Nicio factură în acest filtru'}
               </h2>
               <p className="empty-desc">
                 {filter === 'payable'
-                  ? 'Toate facturile eligibile sunt la zi. Apasă „Actualizează facturi” când dorești să verifici din nou portalul.'
-                  : 'Încearcă un alt filtru pentru a vedea facturile disponibile.'}
+                  ? pendingPortalProofInvoices.length > 0
+                    ? `Mai ai ${pendingPortalProofInvoices.length} ${
+                        pendingPortalProofInvoices.length === 1
+                          ? 'factură acoperită'
+                          : 'facturi acoperite'
+                      } din avans care așteaptă încărcarea dovezii în secțiunea „De încărcat pe portal” de mai sus.`
+                    : 'Toate facturile eligibile sunt la zi. Apasă „Actualizează facturi” când dorești să verifici din nou portalul.'
+                  : filter === 'attention' && pendingPortalProofInvoices.length > 0
+                    ? `Mai ai ${pendingPortalProofInvoices.length} ${
+                        pendingPortalProofInvoices.length === 1
+                          ? 'dovadă de avans'
+                          : 'dovezi de avans'
+                      } de încărcat în secțiunea „De încărcat pe portal” de mai sus.`
+                    : 'Încearcă un alt filtru pentru a vedea facturile disponibile.'}
               </p>
             </div>
           )
@@ -2203,13 +2421,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                   {expanded ? (
                     <div className="col" style={{ gap: 10 }}>
                       {yearBucket.months.map((month, monthIdx) => {
-                        const eligibleInMonth = month.invoices.filter(
-                          (i) =>
-                            i.classification === 'PAYABLE' &&
-                            !i.isPaid &&
-                            !i.activeTransferId &&
-                            !i.isHidden
-                        );
+                        const eligibleInMonth = month.invoices.filter(isEligiblePayableInvoice);
                         const allMonthSelected =
                           eligibleInMonth.length > 0 &&
                           eligibleInMonth.every((i) => selectedIds.has(i.id));
@@ -2909,8 +3121,13 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 ? { right, bottom: Math.max(12, window.innerHeight - anchorRect.top + 6) }
                 : { right, top: Math.max(12, Math.min(anchorRect.bottom + 6, window.innerHeight - 160)) };
 
-              const closeAndClearSelection = () => {
+              const closeMenuNow = () => {
                 setOpenMenu(null);
+                setOpenMenuMore(false);
+              };
+
+              const closeAndClearSelection = () => {
+                closeMenuNow();
                 setSelectedIds((prev) => {
                   if (!prev.has(inv.id)) return prev;
                   const next = new Set(prev);
@@ -2919,198 +3136,269 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                 });
               };
 
+              const canUploadAdvanceProof = Boolean(
+                isInvoiceFullyCoveredByAdvance(inv) &&
+                  !inv.isPaid &&
+                  !inv.activeTransferId &&
+                  onOpenAdvanceUploadProof
+              );
+
+              type MenuActionSpec = {
+                key: string;
+                icon: React.ReactNode;
+                label: string;
+                onClick: () => void;
+              };
+
+              const primaryActions: MenuActionSpec[] = [];
+              const secondaryActions: MenuActionSpec[] = [];
+
+              if (inv.isHidden) {
+                if (onSetInvoiceHidden) {
+                  primaryActions.push({
+                    key: 'unhide',
+                    icon: <Eye size={14} />,
+                    label: 'Afișează din nou',
+                    onClick: () => {
+                      closeMenuNow();
+                      void onSetInvoiceHidden(inv.id, false);
+                    }
+                  });
+                }
+                primaryActions.push({
+                  key: 'lines',
+                  icon: <FileText size={14} />,
+                  label: 'Vezi liniile facturii',
+                  onClick: () => {
+                    closeMenuNow();
+                    void toggleExpandLines(inv);
+                  }
+                });
+                primaryActions.push({
+                  key: 'manual-attach',
+                  icon: <FileUp size={14} />,
+                  label: 'Am plătit deja — atașează dovada',
+                  onClick: () => {
+                    closeMenuNow();
+                    onOpenManualAttach(inv);
+                  }
+                });
+              } else {
+                if (
+                  inv.advancePortalUploadState === 'pending_uncertain' &&
+                  onVerifyAdvancePortalProof
+                ) {
+                  primaryActions.push({
+                    key: 'verify-advance-portal',
+                    icon: <RefreshCw size={14} />,
+                    label: 'Verifică pe portal',
+                    onClick: () => {
+                      closeMenuNow();
+                      void onVerifyAdvancePortalProof(inv);
+                    }
+                  });
+                }
+                if (canUploadAdvanceProof && onOpenAdvanceUploadProof) {
+                  primaryActions.push({
+                    key: 'upload-advance-proof',
+                    icon: <FileUp size={14} />,
+                    label: 'Încarcă dovada avansului pe portal',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenAdvanceUploadProof(inv);
+                    }
+                  });
+                }
+                if (canSelect) {
+                  primaryActions.push({
+                    key: 'pay-george',
+                    icon: <CreditCard size={14} />,
+                    label: 'Plătește asistat (BCR George)',
+                    onClick: () => {
+                      closeMenuNow();
+                      onStartPaySelected([inv.id]);
+                    }
+                  });
+                }
+                if (canAllocateAdvance && onOpenAdvanceAllocate) {
+                  primaryActions.push({
+                    key: 'advance-allocate',
+                    icon: <Wallet size={14} />,
+                    label:
+                      getInvoiceAdvanceCoveredBani(inv) > 0n
+                        ? 'Gestionează avansul…'
+                        : 'Acoperă din avans…',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenAdvanceAllocate(inv);
+                    }
+                  });
+                }
+                if (!canUploadAdvanceProof) {
+                  primaryActions.push({
+                    key: 'manual-attach',
+                    icon: <FileUp size={14} />,
+                    label: 'Am plătit deja — atașează dovada',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenManualAttach(inv);
+                    }
+                  });
+                } else {
+                  secondaryActions.push({
+                    key: 'manual-attach',
+                    icon: <FileUp size={14} />,
+                    label: 'Am plătit deja — atașează dovada',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenManualAttach(inv);
+                    }
+                  });
+                }
+
+                if (primaryActions.length < 4) {
+                  primaryActions.push({
+                    key: 'lines',
+                    icon: <FileText size={14} />,
+                    label: 'Vezi liniile facturii',
+                    onClick: () => {
+                      closeMenuNow();
+                      void toggleExpandLines(inv);
+                    }
+                  });
+                } else {
+                  secondaryActions.push({
+                    key: 'lines',
+                    icon: <FileText size={14} />,
+                    label: 'Vezi liniile facturii',
+                    onClick: () => {
+                      closeMenuNow();
+                      void toggleExpandLines(inv);
+                    }
+                  });
+                }
+
+                // Secondary actions behind "Mai multe"
+                if (canRequestCashier && onRequestCashierAmount) {
+                  secondaryActions.push({
+                    key: 'request-cashier',
+                    icon: <MessageSquare size={14} />,
+                    label: 'Solicită suma casierului',
+                    onClick: () => {
+                      closeMenuNow();
+                      onRequestCashierAmount(inv);
+                    }
+                  });
+                }
+                if (!isPersonalLocation) {
+                  secondaryActions.push({
+                    key: 'portal-paid-cashier',
+                    icon: <MessageSquare size={14} />,
+                    label: 'Deja pe portal — trimite casierului',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenPortalAlreadyPaidCashierOnly(inv);
+                    }
+                  });
+                }
+                if (canUseAsAdvanceSource && onOpenAdvanceCreateSource) {
+                  secondaryActions.push({
+                    key: 'create-advance-source',
+                    icon: <Wallet size={14} />,
+                    label: 'Folosește ca sursă de avans',
+                    onClick: () => {
+                      closeMenuNow();
+                      onOpenAdvanceCreateSource(inv);
+                    }
+                  });
+                }
+                if (!isHideLocked && onSetInvoiceHidden) {
+                  secondaryActions.push({
+                    key: 'hide-external-fund',
+                    icon: <Landmark size={14} />,
+                    label: 'Plătită din alt fond (Conferință / alt cont)',
+                    onClick: () => {
+                      closeAndClearSelection();
+                      void onSetInvoiceHidden(inv.id, true, 'Plătită din alt fond');
+                    }
+                  });
+                  secondaryActions.push({
+                    key: 'hide-inactive',
+                    icon: <EyeOff size={14} />,
+                    label: 'Ascunde — biserică inactivă',
+                    onClick: () => {
+                      closeAndClearSelection();
+                      void onSetInvoiceHidden(
+                        inv.id,
+                        true,
+                        'Biserică inactivă / nu o plătesc'
+                      );
+                    }
+                  });
+                }
+              }
+
               return (
                 <>
                   <div
                     style={{ position: 'fixed', inset: 0, zIndex: 1999 }}
-                    onClick={() => setOpenMenu(null)}
+                    onClick={closeMenuNow}
                   />
                   <div
                     className="menu-popover"
                     role="menu"
+                    aria-label={`Acțiuni factura ${inv.invoiceNumber}`}
                     style={popoverStyle}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {inv.isHidden ? (
-                      <>
-                        {onSetInvoiceHidden ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              void onSetInvoiceHidden(inv.id, false);
-                            }}
-                          >
-                            <Eye size={14} />
-                            Afișează din nou
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="menu-item"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            void toggleExpandLines(inv);
-                          }}
-                        >
-                          <FileText size={14} />
-                          Vezi liniile facturii
-                        </button>
-                        <div className="menu-divider" />
-                        <button
-                          type="button"
-                          className="menu-item"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            onOpenManualAttach(inv);
-                          }}
-                        >
-                          <FileUp size={14} />
-                          Am plătit deja — atașează dovada
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        {canSelect ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onStartPaySelected([inv.id]);
-                            }}
-                          >
-                            <CreditCard size={14} />
-                            Plătește asistat (BCR George)
-                          </button>
-                        ) : null}
-                        {canRequestCashier && onRequestCashierAmount ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onRequestCashierAmount(inv);
-                            }}
-                          >
-                            <MessageSquare size={14} />
-                            Solicită suma casierului
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="menu-item"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            onOpenManualAttach(inv);
-                          }}
-                        >
-                          <FileUp size={14} />
-                          Am plătit deja — atașează dovada
-                        </button>
-                        {!isPersonalLocation ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenPortalAlreadyPaidCashierOnly(inv);
-                            }}
-                          >
-                            <MessageSquare size={14} />
-                            Deja pe portal — trimite casierului
-                          </button>
-                        ) : null}
+                    {primaryActions.map((act) => (
+                      <button
+                        key={act.key}
+                        type="button"
+                        role="menuitem"
+                        className="menu-item"
+                        onClick={act.onClick}
+                      >
+                        {act.icon}
+                        <span>{act.label}</span>
+                      </button>
+                    ))}
 
+                    {secondaryActions.length > 0 ? (
+                      <>
                         <div className="menu-divider" />
                         <button
                           type="button"
-                          className="menu-item"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            void toggleExpandLines(inv);
-                          }}
+                          role="menuitem"
+                          className="menu-item menu-more-toggle"
+                          aria-expanded={openMenuMore}
+                          onClick={() => setOpenMenuMore((prev) => !prev)}
                         >
-                          <FileText size={14} />
-                          Vezi liniile facturii
+                          <ChevronDown
+                            size={14}
+                            className={`menu-more-chevron ${openMenuMore ? 'is-open' : ''}`}
+                          />
+                          <span>{openMenuMore ? 'Mai puține' : 'Mai multe'}</span>
                         </button>
-                        {isInvoiceFullyCoveredByAdvance(inv) &&
-                        !inv.isPaid &&
-                        !inv.activeTransferId &&
-                        onOpenAdvanceUploadProof ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenAdvanceUploadProof(inv);
-                            }}
-                          >
-                            <FileUp size={14} />
-                            Încarcă dovada avansului pe portal
-                          </button>
-                        ) : null}
-                        {canAllocateAdvance && onOpenAdvanceAllocate ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenAdvanceAllocate(inv);
-                            }}
-                          >
-                            <Wallet size={14} />
-                            {getInvoiceAdvanceCoveredBani(inv) > 0n
-                              ? 'Gestionează avansul…'
-                              : 'Acoperă din avans…'}
-                          </button>
-                        ) : null}
-                        {canUseAsAdvanceSource && onOpenAdvanceCreateSource ? (
-                          <button
-                            type="button"
-                            className="menu-item"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenAdvanceCreateSource(inv);
-                            }}
-                          >
-                            <Wallet size={14} />
-                            Folosește ca sursă de avans
-                          </button>
-                        ) : null}
-                        {!isHideLocked && onSetInvoiceHidden ? (
-                          <>
-                            <button
-                              type="button"
-                              className="menu-item"
-                              onClick={() => {
-                                closeAndClearSelection();
-                                void onSetInvoiceHidden(inv.id, true, 'Plătită din alt fond');
-                              }}
-                            >
-                              <Landmark size={14} />
-                              Plătită din alt fond (Conferință / alt cont)
-                            </button>
-                            <button
-                              type="button"
-                              className="menu-item"
-                              onClick={() => {
-                                closeAndClearSelection();
-                                void onSetInvoiceHidden(
-                                  inv.id,
-                                  true,
-                                  'Biserică inactivă / nu o plătesc'
-                                );
-                              }}
-                            >
-                              <EyeOff size={14} />
-                              Ascunde — biserică inactivă
-                            </button>
-                          </>
+
+                        {openMenuMore ? (
+                          <div className="menu-secondary-group">
+                            {secondaryActions.map((act) => (
+                              <button
+                                key={act.key}
+                                type="button"
+                                role="menuitem"
+                                className="menu-item"
+                                onClick={act.onClick}
+                              >
+                                {act.icon}
+                                <span>{act.label}</span>
+                              </button>
+                            ))}
+                          </div>
                         ) : null}
                       </>
-                    )}
+                    ) : null}
                   </div>
                 </>
               );

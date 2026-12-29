@@ -388,6 +388,11 @@ select,
   flex-wrap: wrap;
 }
 
+.page-header > div:first-child {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
 .page-title {
   margin: 0;
   font-size: 26px;
@@ -630,6 +635,11 @@ select,
 .icon-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
 }
 
 /* Inputs, Selects, Textareas */
@@ -918,6 +928,76 @@ select,
 .callout-text {
   color: var(--text-secondary);
   line-height: 1.45;
+}
+
+.top-alerts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.top-alerts-stack .callout {
+  padding: 11px 14px;
+}
+
+.top-alerts-group {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  overflow: hidden;
+}
+
+.top-alerts-summary {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  flex-wrap: wrap;
+}
+
+.top-alerts-summary:hover {
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.top-alerts-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.top-alerts-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.top-alerts-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.top-alerts-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 10px 10px;
+}
+
+.top-alerts-body .callout {
+  padding: 11px 13px;
+  background: var(--bg-card);
 }
 
 /* ==========================================================================
@@ -1352,7 +1432,9 @@ select,
 .menu-popover {
   position: fixed;
   min-width: 268px;
-  max-width: 320px;
+  max-width: min(320px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: 12px;
   background: var(--bg-card-elevated);
@@ -1430,6 +1512,37 @@ select,
 
 .menu-item:hover svg {
   color: #ffffff;
+}
+
+.menu-item:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.menu-item:focus-visible svg {
+  color: var(--accent);
+}
+
+.menu-more-toggle {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.menu-more-chevron {
+  transition: transform 140ms var(--ease-apple);
+}
+
+.menu-more-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.menu-secondary-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
 }
 
 .menu-item:disabled {
@@ -2240,6 +2353,17 @@ select,
   box-shadow: 0 0 0 1px var(--accent-border);
 }
 
+.advance-source-card.is-ineligible {
+  opacity: 0.66;
+  cursor: not-allowed;
+  background: var(--bg-subtle);
+  border-style: dashed;
+}
+
+.advance-source-card.is-ineligible:hover {
+  border-color: var(--border-hairline);
+}
+
 .advance-progress-track {
   width: 100%;
   height: 5px;
@@ -2350,7 +2474,7 @@ select,
   white-space: nowrap;
 }
 
-/* Fișa avansului (3-block Apple-style card) */
+/* Fișa avansului (calm pastor-first card) */
 .advance-fisa-card {
   border-radius: 14px;
   border: 1px solid var(--border-hairline);
@@ -2358,6 +2482,48 @@ select,
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  transition: border-color 140ms var(--ease-apple), box-shadow 140ms var(--ease-apple);
+}
+
+.advance-fisa-card.is-focused {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-card);
+}
+
+.advance-fisa-card.is-archived {
+  opacity: 0.86;
+}
+
+.advance-fisa-header {
+  padding: 13px 16px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.advance-fisa-identity {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.advance-fisa-church {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  color: var(--text-primary);
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.advance-fisa-provider {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .advance-fisa-source {
@@ -2374,14 +2540,21 @@ select,
   padding: 15px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  border-bottom: 1px solid var(--border-hairline);
+  gap: 12px;
+}
+
+.advance-fisa-balance-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
 }
 
 .advance-fisa-balance {
-  font-size: 26px;
+  font-size: 27px;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.022em;
   line-height: 1.1;
   color: var(--text-primary);
 }
@@ -2390,13 +2563,112 @@ select,
   color: var(--text-secondary);
 }
 
+.advance-fisa-balance-caption {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+}
+
+.advance-fisa-anchor-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.advance-fisa-anchor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.advance-fisa-anchor-pill svg {
+  flex-shrink: 0;
+}
+
+.advance-fisa-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.advance-fisa-actions .is-active-toggle {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.advance-fisa-details {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.advance-fisa-details summary {
+  cursor: pointer;
+  padding: 10px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.advance-fisa-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.advance-fisa-details summary:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent-border);
+}
+
+.advance-fisa-details[open] summary svg {
+  transform: rotate(180deg);
+}
+
+.advance-fisa-details-body {
+  padding: 0 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.advance-fisa-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.advance-fisa-meta-list strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 .advance-fisa-equation {
   font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.45;
   padding: 8px 11px;
   border-radius: 9px;
-  background: var(--bg-subtle);
+  background: var(--bg-card);
   border: 1px solid var(--border-hairline);
 }
 
@@ -2432,6 +2704,7 @@ select,
 
 .advance-fisa-timeline {
   padding: 12px 16px 14px;
+  border-top: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -2439,13 +2712,14 @@ select,
 
 .advance-timeline-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   padding: 9px 11px;
   border-radius: 10px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
 }
 
 .advance-timeline-row.is-checkpoint {
@@ -2459,11 +2733,44 @@ select,
 }
 
 .advance-timeline-row.is-included {
-  opacity: 0.68;
+  opacity: 0.72;
+}
+
+.advance-timeline-row.is-locked {
+  border-color: var(--amber-border);
+}
+
+.advance-undo-lock-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 5px;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--amber);
+}
+
+.advance-undo-lock-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.advance-undo-lock-btn:hover {
+  color: var(--accent-hover);
 }
 
 .advance-checkpoint-panel {
-  margin: 0 16px 12px;
+  margin: 0 16px 14px;
   padding: 13px 14px;
   border-radius: 12px;
   background: var(--bg-subtle);
@@ -2473,6 +2780,7 @@ select,
   gap: 11px;
 }
 
+.advance-other-sources-details,
 .advance-archived-details {
   border-radius: 11px;
   border: 1px solid var(--border-hairline);
@@ -2480,6 +2788,7 @@ select,
   padding: 10px 13px;
 }
 
+.advance-other-sources-details summary,
 .advance-archived-details summary {
   cursor: pointer;
   font-size: 12.5px;
@@ -2491,8 +2800,89 @@ select,
   gap: 6px;
 }
 
+.advance-other-sources-details summary::-webkit-details-marker,
 .advance-archived-details summary::-webkit-details-marker {
   display: none;
+}
+
+/* Multi-document radio picker for upload_advance_proof */
+.advance-proof-radio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.advance-proof-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  transition: border-color 140ms var(--ease-apple), background 140ms var(--ease-apple);
+}
+
+.advance-proof-radio-option:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+}
+
+.advance-proof-radio-option.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
+.advance-proof-radio-option.is-disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
+.advance-proof-radio-option input[type='radio'] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.advance-proof-radio-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.advance-proof-radio-filename {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.advance-proof-radio-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.advance-proof-radio-warn {
+  font-size: 11.5px;
+  color: var(--amber);
+  margin-top: 2px;
+}
+
+@media (max-width: 1020px) {
+  .advance-fisa-anchor-meta {
+    align-items: flex-start;
+  }
+
+  .advance-fisa-balance {
+    font-size: 24px;
+  }
 }
 
 /* Onboarding Step 1 — Calm personal-account hint */

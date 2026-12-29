@@ -16,10 +16,12 @@
  * - Exports UTF-8 BOM CSV with strict formula-injection neutralization on text cells.
  */
 
-import { getInvoiceAdvanceCoveredBani } from '../../shared/advance';
+import { computeInvoiceAdvanceUsage, getInvoiceAdvanceCoveredBani } from '../../shared/advance';
 import { POST_COMMIT_STATUSES, STATUS_PROTECTION_RANK } from '../../shared/fsm';
 import { baniToDecimalDot, baniToString, stringToBani } from '../../shared/money';
 import type {
+  AdvanceAllocation,
+  AdvanceReconciliation,
   CommunityReportGroup,
   CommunityReportRow,
   InvoiceRecord,
@@ -250,16 +252,22 @@ export class ReportsService implements IReportsService {
     const visibleInvoices = this.ledger.listInvoices().filter((inv) => !inv.isHidden);
     const offsettingPairs = detectOffsettingPairs(visibleInvoices);
     const transfers = this.ledger.listTransfers();
+    const activeAdvanceAllocs =
+      this.ledger.listAdvanceAllocations?.({ includeReversed: false }) ?? [];
     const activeAdvanceRecons =
       this.ledger.listAdvanceReconciliations?.({ includeReversed: false }) ?? [];
-    const linkedAdjustmentAbsByInvoiceId = new Map<string, bigint>();
+    const allocsByInvoiceId = new Map<string, AdvanceAllocation[]>();
+    for (const a of activeAdvanceAllocs) {
+      const list = allocsByInvoiceId.get(a.targetInvoiceRecordId);
+      if (list) list.push(a);
+      else allocsByInvoiceId.set(a.targetInvoiceRecordId, [a]);
+    }
+    const reconsByInvoiceId = new Map<string, AdvanceReconciliation[]>();
     for (const r of activeAdvanceRecons) {
       if (r.kind !== 'adjustment' || !r.linkedInvoiceRecordId) continue;
-      const d = stringToBani(r.deltaBani);
-      if (d < 0n) {
-        const prev = linkedAdjustmentAbsByInvoiceId.get(r.linkedInvoiceRecordId) ?? 0n;
-        linkedAdjustmentAbsByInvoiceId.set(r.linkedInvoiceRecordId, prev + -d);
-      }
+      const list = reconsByInvoiceId.get(r.linkedInvoiceRecordId);
+      if (list) list.push(r);
+      else reconsByInvoiceId.set(r.linkedInvoiceRecordId, [r]);
     }
 
     const transfersByInvoiceKey = new Map<string, PaymentTransfer[]>();
@@ -304,7 +312,7 @@ export class ReportsService implements IReportsService {
       const suma = stringToBani(inv.sumaBani);
       const portalPaid = stringToBani(inv.paidAmountBani);
       const portalRemaining = stringToBani(inv.remainingBani);
-      const { hasDataContradiction, dataContradictionNoteRo } = detectDataContradiction(
+      let { hasDataContradiction, dataContradictionNoteRo } = detectDataContradiction(
         inv,
         suma,
         portalPaid,
@@ -313,6 +321,23 @@ export class ReportsService implements IReportsService {
 
       const pairInfo = offsettingPairs.get(inv.id);
       const advanceCovered = getInvoiceAdvanceCoveredBani(inv);
+      const invAdvanceUsage = computeInvoiceAdvanceUsage({
+        invoiceRecordId: inv.id,
+        invoiceGrossBani: suma > 0n ? suma : 0n,
+        allocations: allocsByInvoiceId.get(inv.id) ?? [],
+        reconciliations: reconsByInvoiceId.get(inv.id) ?? []
+      });
+      const effectiveAllocatedBani =
+        invAdvanceUsage.activeAllocationCount > 0
+          ? invAdvanceUsage.activeAllocatedBani
+          : advanceCovered;
+      const effectiveLinkedAdjBani = invAdvanceUsage.linkedAdjustmentBani;
+      const effectiveAdvanceTotalBani = effectiveAllocatedBani + effectiveLinkedAdjBani;
+      const hasAdvanceDoubleCountConflict =
+        Boolean(inv.advanceDoubleCountingConflict) ||
+        invAdvanceUsage.hasDoubleCountingConflict ||
+        (suma > 0n && effectiveAdvanceTotalBani > suma);
+
       let isOffsettingPair = false;
       let isPartialPaid = false;
       let paidToConferenceBani = 0n;
@@ -338,11 +363,12 @@ export class ReportsService implements IReportsService {
         unpaidBani = 0n;
         statusLabelRo = 'Credit / stornare';
       } else if (confirmedTransfer !== null) {
-        if (advanceCovered > 0n) {
+        if (effectiveAdvanceTotalBani > 0n) {
           const transferAmt = stringToBani(confirmedTransfer.amountBani);
           paidToConferenceBani = transferAmt < 0n ? 0n : transferAmt > suma ? suma : transferAmt;
           const headroom = suma > paidToConferenceBani ? suma - paidToConferenceBani : 0n;
-          coveredByAdvanceBani = advanceCovered < headroom ? advanceCovered : headroom;
+          coveredByAdvanceBani =
+            effectiveAdvanceTotalBani < headroom ? effectiveAdvanceTotalBani : headroom;
           unpaidBani =
             suma > paidToConferenceBani + coveredByAdvanceBani
               ? suma - paidToConferenceBani - coveredByAdvanceBani
@@ -363,36 +389,31 @@ export class ReportsService implements IReportsService {
           statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
         }
       } else if (inv.isPaid) {
-        const linkedAdjAbs = linkedAdjustmentAbsByInvoiceId.get(inv.id) ?? 0n;
-        if (advanceCovered > 0n) {
-          coveredByAdvanceBani = advanceCovered < suma ? advanceCovered : suma;
+        if (effectiveAdvanceTotalBani > 0n) {
+          coveredByAdvanceBani =
+            effectiveAdvanceTotalBani < suma ? effectiveAdvanceTotalBani : suma;
           paidToConferenceBani = suma > coveredByAdvanceBani ? suma - coveredByAdvanceBani : 0n;
           unpaidBani = 0n;
-          statusLabelRo = inv.advancePortalPaidConflict
-            ? isPersonal
-              ? 'Personal — achitat (verifică avans)'
-              : 'Achitat (verifică avans)'
-            : isPersonal
-              ? 'Personal — acoperită din avans'
-              : 'Acoperită din avans';
-        } else if (linkedAdjAbs > 0n) {
-          coveredByAdvanceBani = linkedAdjAbs < suma ? linkedAdjAbs : suma;
-          paidToConferenceBani = suma > coveredByAdvanceBani ? suma - coveredByAdvanceBani : 0n;
-          unpaidBani = 0n;
-          statusLabelRo = isPersonal
-            ? 'Personal — acoperită din avans'
-            : 'Acoperită din avans';
+          statusLabelRo =
+            inv.advancePortalPaidConflict && effectiveAllocatedBani > 0n
+              ? isPersonal
+                ? 'Personal — achitat (verifică avans)'
+                : 'Achitat (verifică avans)'
+              : isPersonal
+                ? 'Personal — acoperită din avans'
+                : 'Acoperită din avans';
         } else {
           paidToConferenceBani = suma;
           coveredByAdvanceBani = 0n;
           unpaidBani = 0n;
           statusLabelRo = isPersonal ? 'Personal — achitat' : 'Achitat';
         }
-      } else if (advanceCovered > 0n) {
+      } else if (effectiveAdvanceTotalBani > 0n) {
         const clampedPaid = portalPaid < 0n ? 0n : portalPaid > suma ? suma : portalPaid;
         paidToConferenceBani = clampedPaid;
         const headroom = suma > clampedPaid ? suma - clampedPaid : 0n;
-        coveredByAdvanceBani = advanceCovered < headroom ? advanceCovered : headroom;
+        coveredByAdvanceBani =
+          effectiveAdvanceTotalBani < headroom ? effectiveAdvanceTotalBani : headroom;
         unpaidBani =
           suma > clampedPaid + coveredByAdvanceBani
             ? suma - clampedPaid - coveredByAdvanceBani
@@ -428,6 +449,15 @@ export class ReportsService implements IReportsService {
         } else {
           statusLabelRo = 'De plată';
         }
+      }
+
+      if (hasAdvanceDoubleCountConflict && !isOffsettingPair) {
+        const advConflictNote =
+          'Conflict de dublă scădere din avans (alocări și/sau ajustări legate depășesc valoarea facturii sau se suprapun pe aceeași sursă). Verifică istoricul avansului.';
+        hasDataContradiction = true;
+        dataContradictionNoteRo = dataContradictionNoteRo
+          ? `${dataContradictionNoteRo} ${advConflictNote}`
+          : advConflictNote;
       }
 
       if (hasDataContradiction && !isOffsettingPair) {
