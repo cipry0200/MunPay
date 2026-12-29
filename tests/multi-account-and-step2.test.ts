@@ -1070,13 +1070,14 @@ describe('FacturiScreen default Pe biserici, advance strip, reordering & action 
     // Permanent advance balance strip rendered even though "De plată" has 0 unpaid invoices
     expect(html).toContain('facturi-advance-strip');
     expect(html).toContain('facturi-advance-pill');
-    expect(html).toContain('Avans · Biserica Alfa (ENGIE)');
+    expect(html).toContain('Disponibil din avans · Biserica Alfa (ENGIE)');
     expect(html).toContain('976,36');
     expect(html).toContain('Avans · Biserica Zero (ENGIE)');
     expect(html).toContain('is-exhausted');
     expect(html).toContain('epuizat');
     expect(html).not.toContain('Biserica Arhivată');
-    expect(html).toContain('Nu ai facturi neachitate de plată');
+    expect(html).toContain('Toate bisericile sunt la zi — nu ai facturi noi de plată');
+    expect(html).toContain('Situația este la zi — nu sunt facturi noi de plată');
 
     // Pe biserici is active by default and appears BEFORE Pe luni in the segmented control
     const htmlWithPayable = renderToStaticMarkup(

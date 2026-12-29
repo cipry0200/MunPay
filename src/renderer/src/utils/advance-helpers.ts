@@ -445,6 +445,60 @@ export function isAdvanceFullyCoveredMissingPortalProof(
   );
 }
 
+/**
+ * Returns advance-covered unpaid invoices missing a portal proof, while excluding
+ * invoices where EVERY active advance allocation covering them is already pre-cutoff
+ * under an active `cutoff_date` checkpoint (settled in accounting's periodic table).
+ */
+export function collectAdvancePendingPortalInvoices(
+  invoices: readonly InvoiceRecord[],
+  allocations?: readonly Pick<
+    AdvanceAllocation,
+    'advanceSourceId' | 'targetInvoiceRecordId' | 'status'
+  >[],
+  reconciliations?: readonly AdvanceReconciliation[]
+): InvoiceRecord[] {
+  const candidates = invoices.filter((inv) => isAdvanceFullyCoveredMissingPortalProof(inv));
+  if (
+    candidates.length === 0 ||
+    !allocations ||
+    allocations.length === 0 ||
+    !reconciliations ||
+    reconciliations.length === 0
+  ) {
+    return candidates;
+  }
+
+  const recsBySource = new Map<string, AdvanceReconciliation[]>();
+  for (const r of reconciliations) {
+    const list = recsBySource.get(r.advanceSourceId);
+    if (list) list.push(r);
+    else recsBySource.set(r.advanceSourceId, [r]);
+  }
+  const activeCheckpointBySource = new Map<string, AdvanceReconciliation | null>();
+  for (const [sourceId, recs] of recsBySource.entries()) {
+    activeCheckpointBySource.set(sourceId, pickActiveAdvanceCheckpoint(recs));
+  }
+
+  const allocsByInvoice = new Map<string, string[]>();
+  for (const a of allocations) {
+    if (a.status !== 'active') continue;
+    const list = allocsByInvoice.get(a.targetInvoiceRecordId);
+    if (list) list.push(a.advanceSourceId);
+    else allocsByInvoice.set(a.targetInvoiceRecordId, [a.advanceSourceId]);
+  }
+
+  return candidates.filter((inv) => {
+    const sourceIds = allocsByInvoice.get(inv.id);
+    if (!sourceIds || sourceIds.length === 0 || !inv.issueDate) return true;
+    const allPreCutoff = sourceIds.every((sid) => {
+      const cp = activeCheckpointBySource.get(sid) ?? null;
+      return Boolean(cp && cp.cutoffMode === 'cutoff_date' && inv.issueDate <= cp.effectiveDate);
+    });
+    return !allPreCutoff;
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 5. Pure helper for demo mode invoice recomputation with advances
 // ---------------------------------------------------------------------------

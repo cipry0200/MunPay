@@ -1000,6 +1000,28 @@ select,
   background: var(--bg-card);
 }
 
+.payable-zero-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--green-border);
+  background: var(--green-soft);
+}
+
+.church-up-to-date-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 18px;
+  border-top: 1px solid var(--border-hairline);
+}
+
 /* ==========================================================================
    Invoice Rows & Church Groups
    ========================================================================== */

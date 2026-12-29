@@ -70,7 +70,7 @@ export const AdvanceSummaryStrip: React.FC<AdvanceSummaryStripProps> = ({
           >
             <Wallet size={13} />
             <span className="facturi-advance-pill-text">
-              Avans · {s.locationName}
+              {isExhausted ? 'Avans' : 'Disponibil din avans'} · {s.locationName}
               {s.providerName ? ` (${s.providerName})` : ''}:{' '}
               {isExhausted ? (
                 <strong>epuizat</strong>

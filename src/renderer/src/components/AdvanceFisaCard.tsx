@@ -106,6 +106,15 @@ interface BulkPreviewRow {
   skipReason?: string;
 }
 
+function isCautiousBulkCandidate(
+  inv: Pick<InvoiceRecord, 'issueDate' | 'classification'>,
+  sourceIssueDate?: string | null
+): { isPreAdvance: boolean; isReviewOnly: boolean } {
+  const isPreAdvance = Boolean(sourceIssueDate && inv.issueDate && inv.issueDate < sourceIssueDate);
+  const isReviewOnly = inv.classification !== 'PAYABLE';
+  return { isPreAdvance, isReviewOnly };
+}
+
 type TimelineEntry =
   | { kind: 'checkpoint'; sortKey: string; recon: AdvanceReconciliation }
   | { kind: 'adjustment'; sortKey: string; recon: AdvanceReconciliation }
@@ -200,8 +209,8 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
   const [adjAmountText, setAdjAmountText] = useState('');
   const [adjNote, setAdjNote] = useState('');
 
-  // Bulk apply panel ("Aplică pe facturi")
-  const [bulkUncheckedIds, setBulkUncheckedIds] = useState<string[]>([]);
+  // Bulk apply panel ("Aplică pe facturi") — null uses cautious defaults (pre-advance & review-only unchecked)
+  const [bulkUncheckedIds, setBulkUncheckedIds] = useState<string[] | null>(null);
   const [bulkNote, setBulkNote] = useState('');
 
   const isBusy = busy || localBusy;
@@ -363,7 +372,21 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
     });
   }, [isArchived, avail, source, locationInvoices, advanceAllocations, advanceReconciliations]);
 
-  const uncheckedSet = useMemo(() => new Set(bulkUncheckedIds), [bulkUncheckedIds]);
+  const defaultUncheckedBulkIds = useMemo(
+    () =>
+      bulkCandidates
+        .filter((inv) => {
+          const flags = isCautiousBulkCandidate(inv, source.sourceIssueDate);
+          return flags.isPreAdvance || flags.isReviewOnly;
+        })
+        .map((inv) => inv.id),
+    [bulkCandidates, source.sourceIssueDate]
+  );
+
+  const uncheckedSet = useMemo(
+    () => new Set(bulkUncheckedIds ?? defaultUncheckedBulkIds),
+    [bulkUncheckedIds, defaultUncheckedBulkIds]
+  );
 
   const bulkPreview = useMemo(() => {
     if (activePanel !== 'apply' || bulkCandidates.length === 0) return null;
@@ -878,6 +901,7 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
                     setActivePanel('none');
                   } else {
                     setActivePanel('apply');
+                    setBulkUncheckedIds(null);
                     setBulkNote('');
                     onError?.('');
                   }
@@ -1276,11 +1300,15 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
           <div className="advance-alloc-list" style={{ maxHeight: 220, overflowY: 'auto' }}>
             {bulkPreview.rows.map((r) => {
               const checked = !uncheckedSet.has(r.invoice.id);
+              const { isPreAdvance, isReviewOnly } = isCautiousBulkCandidate(
+                r.invoice,
+                source.sourceIssueDate
+              );
               return (
                 <label
                   key={r.invoice.id}
                   className="advance-alloc-row"
-                  style={{ cursor: 'pointer', opacity: checked ? 1 : 0.6 }}
+                  style={{ cursor: 'pointer', opacity: checked ? 1 : 0.72 }}
                 >
                   <div className="row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
                     <input
@@ -1291,7 +1319,7 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
                       onChange={(e) => {
                         const isNowChecked = e.target.checked;
                         setBulkUncheckedIds((prev) => {
-                          const set = new Set(prev);
+                          const set = new Set(prev ?? defaultUncheckedBulkIds);
                           if (isNowChecked) set.delete(r.invoice.id);
                           else set.add(r.invoice.id);
                           return Array.from(set);
@@ -1299,9 +1327,23 @@ export const AdvanceFisaCard: React.FC<AdvanceFisaCardProps> = ({
                       }}
                     />
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 500 }}>
-                        {!source.providerName ? `${r.invoice.providerName} · ` : ''}
-                        Nr. <span className="num">{r.invoice.invoiceNumber}</span>
+                      <div className="row" style={{ gap: 6, flexWrap: 'wrap', fontSize: 12.5, fontWeight: 500 }}>
+                        <span>
+                          {r.invoice.providerName ? `${r.invoice.providerName} · ` : ''}
+                          Nr. <span className="num">{r.invoice.invoiceNumber}</span>
+                        </span>
+                        {isPreAdvance ? (
+                          <span className="pill pill-amber" style={{ padding: '1px 6px', fontSize: 10.5 }}>
+                            Emisă înainte de avans
+                          </span>
+                        ) : null}
+                        {isReviewOnly ? (
+                          <span className="pill pill-amber" style={{ padding: '1px 6px', fontSize: 10.5 }}>
+                            {r.invoice.sharedSiblingLocations.length > 0
+                              ? 'Comună (De rezolvat)'
+                              : 'Din „De rezolvat”'}
+                          </span>
+                        ) : null}
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                         <span className="num">{formatRoDate(r.invoice.issueDate)}</span> · De plată:{' '}

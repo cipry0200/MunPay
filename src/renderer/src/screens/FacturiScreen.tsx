@@ -60,13 +60,10 @@ import type {
   VerifyAdvancePortalProofResult
 } from '@shared/types';
 import { ReconcileBanner } from '@renderer/src/components/ReconcileBanner';
-import {
-  AdvanceSummaryStrip,
-  PendingPortalProofsPanel
-} from '@renderer/src/components/FacturiAdvancePanels';
+import { AdvanceSummaryStrip } from '@renderer/src/components/FacturiAdvancePanels';
 import {
   classifyAdvanceStripSources,
-  isAdvanceFullyCoveredMissingPortalProof
+  collectAdvancePendingPortalInvoices
 } from '@renderer/src/utils/advance-helpers';
 import {
   extractInvoiceMonthKey,
@@ -79,7 +76,7 @@ import {
   getRelativeDueDateBadge
 } from '@renderer/src/utils/formatters';
 
-type InvoiceFilter = 'payable' | 'attention' | 'all' | 'hidden';
+type InvoiceFilter = 'payable' | 'attention' | 'advance' | 'all' | 'hidden';
 type GroupingMode = 'months' | 'churches';
 
 interface MonthBucket {
@@ -540,9 +537,28 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
   );
 
   const pendingPortalProofInvoices = useMemo(
-    () => snapshot.invoices.filter((inv) => isAdvanceFullyCoveredMissingPortalProof(inv)),
-    [snapshot.invoices]
+    () =>
+      collectAdvancePendingPortalInvoices(
+        snapshot.invoices,
+        snapshot.advanceAllocations,
+        snapshot.advanceReconciliations
+      ),
+    [snapshot.invoices, snapshot.advanceAllocations, snapshot.advanceReconciliations]
   );
+
+  const pendingPortalProofIds = useMemo(
+    () => new Set(pendingPortalProofInvoices.map((inv) => inv.id)),
+    [pendingPortalProofInvoices]
+  );
+
+  const advancePendingCountByChurchKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const inv of pendingPortalProofInvoices) {
+      const key = `${inv.portalAccountId}:${inv.consumptionId}`;
+      map.set(key, (map.get(key) ?? 0) + 1);
+    }
+    return map;
+  }, [pendingPortalProofInvoices]);
 
   const locationOrderIndex = useMemo(() => {
     const map = new Map<string, number>();
@@ -614,9 +630,10 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       if (inv.isHidden) return false;
       if (filter === 'payable') return isEligiblePayableInvoice(inv);
       if (filter === 'attention') return isAttentionInvoice(inv);
+      if (filter === 'advance') return pendingPortalProofIds.has(inv.id);
       return true;
     });
-  }, [snapshot.invoices, filter]);
+  }, [snapshot.invoices, filter, pendingPortalProofIds]);
 
   // Step 1: Apply diacritic- & money-tolerant search using hoisted criteria
   const statusAndSearchInvoices = useMemo(() => {
@@ -678,6 +695,13 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       });
   }, [filteredInvoices]);
 
+  const showAllChurchesInPayable =
+    filter === 'payable' &&
+    grouping === 'churches' &&
+    !hasSearchQuery &&
+    effectiveYearFilter === 'all' &&
+    snapshot.locations.length > 0;
+
   // Church -> Month grouping (for "Pe biserici" view)
   const groupedByChurch = useMemo<ChurchGroup[]>(() => {
     const groups = new Map<
@@ -705,6 +729,20 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
       }
     }
 
+    if (showAllChurchesInPayable) {
+      for (const loc of snapshot.locations) {
+        const key = `${loc.portalAccountId}:${loc.consumptionId}`;
+        if (!groups.has(key)) {
+          groups.set(key, {
+            key,
+            locationName: loc.name,
+            location: loc,
+            invoices: []
+          });
+        }
+      }
+    }
+
     return Array.from(groups.values())
       .sort((a, b) => {
         const aCid = a.location?.consumptionId ?? a.invoices[0]?.consumptionId ?? '';
@@ -727,7 +765,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
           0n
         )
       }));
-  }, [filteredInvoices, locationMap, locationOrderIndex]);
+  }, [filteredInvoices, locationMap, locationOrderIndex, showAllChurchesInPayable, snapshot.locations]);
 
   function reorderChurchesByIndex(fromIdx: number, toIdx: number) {
     if (!onReorderLocations) return;
@@ -1325,6 +1363,18 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
 
           {/* Row action menu + quick hide/unhide */}
           <div className="invoice-row-actions" onClick={(e) => e.stopPropagation()}>
+            {filter === 'advance' && onOpenAdvanceUploadProof && !isPaidRow ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ whiteSpace: 'nowrap' }}
+                title="Opțional: încarcă dovada avansului pe muntenia.e-utilitati.ro"
+                onClick={() => onOpenAdvanceUploadProof(inv)}
+              >
+                <FileUp size={13} />
+                Încarcă dovada
+              </button>
+            ) : null}
             {inv.isHidden && onSetInvoiceHidden ? (
               <button
                 type="button"
@@ -2014,37 +2064,6 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
           onOpenSource={(target) => onOpenAdvanceManageLocation?.(target)}
         />
 
-        {/* Pending Portal Proofs Panel — visible even when De plată (0) and De rezolvat (0) */}
-        <PendingPortalProofsPanel
-          invoices={snapshot.invoices}
-          onUploadProof={(inv) => onOpenAdvanceUploadProof?.(inv)}
-          onFocusInvoice={(inv) => {
-            const targetYear = extractInvoiceYear(inv.issueDate);
-            const targetMonthKey = extractInvoiceMonthKey(inv.issueDate);
-            setFilter('all');
-            setSearch('');
-            setYearFilter('all');
-            setCollapsedLatestYear(false);
-            setExpandedPriorYears((prev) => {
-              const next = new Set(prev);
-              next.add(targetYear);
-              return next;
-            });
-            const fullLimit = Math.max(MONTH_ROW_PAGE_SIZE, snapshot.invoices.length);
-            setMonthToggleOverrides((prev) => ({
-              ...prev,
-              [`m:all:${targetYear}:${targetMonthKey}`]: true,
-              [`c:all:${inv.portalAccountId}:${inv.consumptionId}:${targetMonthKey}`]: true
-            }));
-            setMonthRowLimits((prev) => ({
-              ...prev,
-              [`m:all:${targetYear}:${targetMonthKey}`]: fullLimit,
-              [`c:all:${inv.portalAccountId}:${inv.consumptionId}:${targetMonthKey}`]: fullLimit
-            }));
-            setHighlightedInvoiceId(inv.id);
-          }}
-        />
-
         {/* Calm 2-tier Toolbar: Status + Search, then Year Pills + Grouping Switch */}
         <div className="col" style={{ gap: 10 }}>
           <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
@@ -2073,6 +2092,20 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               >
                 De rezolvat ({attentionOnlyCount})
               </button>
+              {pendingPortalProofInvoices.length > 0 || filter === 'advance' ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === 'advance'}
+                  className={`segmented-btn ${filter === 'advance' ? 'active' : ''}`}
+                  onClick={() => {
+                    setMonthRowLimits({});
+                    setFilter('advance');
+                  }}
+                >
+                  Din avans ({pendingPortalProofInvoices.length})
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="tab"
@@ -2128,7 +2161,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
             </div>
           </div>
 
-          {statusAndSearchInvoices.length > 0 ? (
+          {statusAndSearchInvoices.length > 0 || showAllChurchesInPayable ? (
             <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
               {/* Year pills (shown when spanning 2+ years) */}
               {availableYears.length >= 2 ? (
@@ -2213,6 +2246,23 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
           ) : null}
         </div>
 
+        {/* Advance-covered invoices calm reassurance callout */}
+        {filter === 'advance' ? (
+          <div className="callout callout-blue">
+            <Wallet size={17} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
+            <div className="callout-body">
+              <div className="callout-title">
+                Facturi acoperite integral din avans (0,00 RON prin bancă)
+              </div>
+              <div className="callout-text">
+                Aceste facturi nu mai necesită transfer bancar. Încărcarea dovezii pe
+                muntenia.e-utilitati.ro este opțională — o poți face doar dacă dorești să nu mai
+                apară „Neachitată” pe portal.
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {/* Hidden invoices reassurance callout */}
         {filter === 'hidden' ? (
           <div className="callout callout-blue">
@@ -2275,7 +2325,7 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
               </button>
             </div>
           </div>
-        ) : filteredInvoices.length === 0 ? (
+        ) : filteredInvoices.length === 0 && !showAllChurchesInPayable ? (
           hasActiveListFilter && tabBaseInvoices.length > 0 ? (
             <div className="card empty-state">
               <div className="empty-icon">
@@ -2319,16 +2369,30 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                         pendingPortalProofInvoices.length === 1
                           ? 'factură acoperită'
                           : 'facturi acoperite'
-                      } din avans care așteaptă încărcarea dovezii în secțiunea „De încărcat pe portal” de mai sus.`
+                      } integral din avans în tab-ul „Din avans (${pendingPortalProofInvoices.length})” (fără transfer bancar nou).`
                     : 'Toate facturile eligibile sunt la zi. Apasă „Actualizează facturi” când dorești să verifici din nou portalul.'
                   : filter === 'attention' && pendingPortalProofInvoices.length > 0
                     ? `Mai ai ${pendingPortalProofInvoices.length} ${
                         pendingPortalProofInvoices.length === 1
-                          ? 'dovadă de avans'
-                          : 'dovezi de avans'
-                      } de încărcat în secțiunea „De încărcat pe portal” de mai sus.`
+                          ? 'factură acoperită'
+                          : 'facturi acoperite'
+                      } din avans în tab-ul „Din avans (${pendingPortalProofInvoices.length})”.`
                     : 'Încearcă un alt filtru pentru a vedea facturile disponibile.'}
               </p>
+              {(filter === 'payable' || filter === 'attention') &&
+              pendingPortalProofInvoices.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ marginTop: 8 }}
+                  onClick={() => {
+                    setMonthRowLimits({});
+                    setFilter('advance');
+                  }}
+                >
+                  Vezi {pendingPortalProofInvoices.length === 1 ? 'factura din avans' : `cele ${pendingPortalProofInvoices.length} facturi din avans`}
+                </button>
+              ) : null}
             </div>
           )
         ) : grouping === 'months' ? (
@@ -2562,6 +2626,41 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
         ) : (
           /* ================= PE BISERICI VIEW ================= */
           <div className="col" style={{ gap: 14 }}>
+            {filteredInvoices.length === 0 && showAllChurchesInPayable ? (
+              <div className="payable-zero-summary" role="status">
+                <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                  <CheckCircle2 size={15} color="var(--green)" style={{ flexShrink: 0 }} />
+                  <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {pendingPortalProofInvoices.length > 0
+                      ? 'Nu ai transferuri bancare de făcut acum'
+                      : 'Toate bisericile sunt la zi — nu ai facturi noi de plată'}
+                  </span>
+                  {pendingPortalProofInvoices.length > 0 ? (
+                    <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                      · {pendingPortalProofInvoices.length}{' '}
+                      {pendingPortalProofInvoices.length === 1
+                        ? 'factură acoperită din avans'
+                        : 'facturi acoperite din avans'}
+                    </span>
+                  ) : null}
+                </div>
+                {pendingPortalProofInvoices.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setMonthRowLimits({});
+                      setFilter('advance');
+                    }}
+                  >
+                    Vezi{' '}
+                    {pendingPortalProofInvoices.length === 1
+                      ? 'factura din avans'
+                      : `cele ${pendingPortalProofInvoices.length} facturi din avans`}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {hasSearchQuery && !autoExpandAllSearchMatches ? (
               <div className="callout callout-blue" style={{ padding: '10px 14px' }}>
                 <Search size={15} color="var(--accent)" style={{ marginTop: 2, flexShrink: 0 }} />
@@ -2717,7 +2816,17 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                       {group.location && !group.location.balanceReconciled ? (
                         <span className="pill pill-amber">Sold parțial neverificat</span>
                       ) : null}
-                      <span className="num" style={{ fontWeight: 700, fontSize: 14.5 }}>
+                      <span
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          fontSize: 14.5,
+                          color:
+                            group.monthBuckets.length === 0
+                              ? 'var(--text-tertiary)'
+                              : 'var(--text-primary)'
+                        }}
+                      >
                         {formatRon(group.subtotalBani)}
                       </span>
                       <button
@@ -2755,6 +2864,48 @@ export const FacturiScreen: React.FC<FacturiScreenProps> = ({
                   </div>
 
                   <div>
+                    {group.monthBuckets.length === 0 ? (() => {
+                      const churchAdvancePendingCount =
+                        advancePendingCountByChurchKey.get(group.key) ?? 0;
+                      const isExternalFund = group.location?.rule === 'SKIP_EXTERNAL_FUND';
+                      return (
+                        <div className="church-up-to-date-row">
+                          <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                            {isExternalFund ? (
+                              <span style={{ color: 'var(--text-tertiary)', fontSize: 12.5 }}>
+                                Plătit din alt fond — exclusă din „De plată”
+                              </span>
+                            ) : (
+                              <>
+                                <CheckCircle2
+                                  size={14}
+                                  color="var(--green)"
+                                  style={{ flexShrink: 0 }}
+                                />
+                                <span style={{ color: 'var(--text-secondary)', fontSize: 12.5 }}>
+                                  Situația este la zi — nu sunt facturi noi de plată
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          {churchAdvancePendingCount > 0 ? (
+                            <button
+                              type="button"
+                              className="pill pill-blue advance-pill-btn num"
+                              title="Vezi facturile acoperite din avans"
+                              onClick={() => {
+                                setMonthRowLimits({});
+                                setFilter('advance');
+                              }}
+                            >
+                              {churchAdvancePendingCount}{' '}
+                              {churchAdvancePendingCount === 1 ? 'acoperită' : 'acoperite'} din
+                              avans
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })() : null}
                     {group.monthBuckets.map((month, monthIdx) => {
                       const monthOpen = isMonthExpandedInChurchView(
                         group.key,

@@ -424,38 +424,120 @@ describe('SWARM 3 — FacturiScreen: De rezolvat, overdue suppression & PendingP
     }
   });
 
-  it('surfaces PendingPortalProofsPanel when De plată (0) and De rezolvat (0) without misleading all-clear copy', () => {
+  it('moves advance-covered unpaid bills to a calm Din avans (N) tab (no top bloat, excludes pre-cutoff bills)', () => {
+    const preCutoffAdv = makeInv({
+      invoiceId: '400',
+      invoiceNumber: 'ADV-PRE-400',
+      issueDate: '2026-02-12',
+      remainingBani: '10153',
+      advanceCoveredBani: '10153',
+      netToPayBani: '0',
+      isPaid: false,
+      documentsBlobId: null
+    });
     const fullAdvPendingProof = makeInv({
       invoiceId: '401',
       invoiceNumber: 'ADV-PROOF-401',
+      issueDate: '2026-05-25',
       remainingBani: '35000',
       advanceCoveredBani: '35000',
       netToPayBani: '0',
       isPaid: false,
       documentsBlobId: null
     });
+    const cp = makeRecon({
+      cutoffMode: 'cutoff_date',
+      effectiveDate: '2026-03-31',
+      confirmedBalanceBani: '259965'
+    });
+    const allocPre = makeAllocation({
+      id: 'alloc_pre',
+      targetInvoiceRecordId: preCutoffAdv.id,
+      targetInvoiceNumber: preCutoffAdv.invoiceNumber,
+      targetIssueDate: preCutoffAdv.issueDate
+    });
+    const allocPost = makeAllocation({
+      id: 'alloc_post',
+      targetInvoiceRecordId: fullAdvPendingProof.id,
+      targetInvoiceNumber: fullAdvPendingProof.invoiceNumber,
+      targetIssueDate: fullAdvPendingProof.issueDate
+    });
 
+    const snap = makeSnapshot({
+      invoices: [preCutoffAdv, fullAdvPendingProof],
+      advanceSources: [makeSource()],
+      advanceAllocations: [allocPre, allocPost],
+      advanceReconciliations: [cp],
+      totalPayableBani: '0'
+    });
+
+    // On De plată (0): no bloated top panel, calm Din avans (1) tab (pre-cutoff excluded!), no misleading all-clear
+    const payableHtml = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        ...BASE_FACTURI_PROPS,
+        snapshot: snap,
+        initialFilter: 'payable'
+      })
+    );
+    expect(payableHtml).toContain('De plată (0)');
+    expect(payableHtml).toContain('De rezolvat (0)');
+    expect(payableHtml).toContain('Din avans (1)');
+    expect(payableHtml).not.toContain('De încărcat pe portal (');
+    expect(payableHtml).not.toContain('ADV-PRE-400');
+    expect(payableHtml).toContain('Vezi factura din avans');
+    expect(payableHtml).toContain('data-source-id="src_gaz"');
+    expect(payableHtml).toContain('Actualizat ANAF:');
+    expect(payableHtml).toContain('Actualizat portal:');
+    expect(payableHtml).not.toContain('Toate facturile eligibile sunt la zi');
+
+    // Inside Din avans tab: calm optional reassurance + 1-click upload button
+    const advanceHtml = renderToStaticMarkup(
+      React.createElement(FacturiScreen, {
+        ...BASE_FACTURI_PROPS,
+        snapshot: snap,
+        onOpenAdvanceUploadProof: () => {},
+        initialFilter: 'advance'
+      })
+    );
+    expect(advanceHtml).toContain('Facturi acoperite integral din avans (0,00 RON prin bancă)');
+    expect(advanceHtml).toContain('opțională');
+    expect(advanceHtml).toContain('ADV-PROOF-401');
+    expect(advanceHtml).not.toContain('ADV-PRE-400');
+    expect(advanceHtml).toContain('Încarcă dovada');
+  });
+
+  it('keeps all churches visible in De plată (Pe biserici) with calm up-to-date status when 0 invoices are due', () => {
+    const extLoc: ChurchLocation = {
+      ...LOC_1,
+      consumptionId: '102',
+      name: 'Librăria Sola Scriptura',
+      rule: 'SKIP_EXTERNAL_FUND'
+    };
+    const upToDateLoc: ChurchLocation = {
+      ...LOC_1,
+      consumptionId: '103',
+      name: 'Odobești'
+    };
     const html = renderToStaticMarkup(
       React.createElement(FacturiScreen, {
         ...BASE_FACTURI_PROPS,
+        invoicesGroupBy: 'churches',
         snapshot: makeSnapshot({
-          invoices: [fullAdvPendingProof],
+          locations: [LOC_1, extLoc, upToDateLoc],
+          invoices: [],
           advanceSources: [makeSource()],
           totalPayableBani: '0'
         }),
         initialFilter: 'payable'
       })
     );
-
     expect(html).toContain('De plată (0)');
-    expect(html).toContain('De rezolvat (0)');
-    expect(html).toContain('De încărcat pe portal (1)');
-    expect(html).toContain('ADV-PROOF-401');
-    expect(html).toContain('Încarcă dovada pe portal');
-    expect(html).toContain('data-source-id="src_gaz"');
-    expect(html).toContain('Actualizat ANAF:');
-    expect(html).toContain('Actualizat portal:');
-    expect(html).not.toContain('Toate facturile eligibile sunt la zi');
+    expect(html).toContain('Toate bisericile sunt la zi — nu ai facturi noi de plată');
+    expect(html).toContain(LOC_1.name);
+    expect(html).toContain('Librăria Sola Scriptura');
+    expect(html).toContain('Odobești');
+    expect(html).toContain('Situația este la zi — nu sunt facturi noi de plată');
+    expect(html).toContain('Plătit din alt fond — exclusă din „De plată”');
   });
 });
 
@@ -894,7 +976,7 @@ describe('SWARM 3 — AdvanceFisaCard & AlocaAvansModal Pastor UX', () => {
     expect(facturiSrc).toContain("'Mai multe'");
     expect(facturiSrc).toContain("e.key === 'Escape'");
     expect(facturiSrc).toContain('AdvanceSummaryStrip');
-    expect(facturiSrc).toContain('PendingPortalProofsPanel');
+    expect(facturiSrc).toContain('collectAdvancePendingPortalInvoices');
 
     const cssSrc = readFileSync(join(process.cwd(), 'src/renderer/src/theme/app.css'), 'utf8');
     expect(cssSrc).toContain('.advance-fisa-card.is-focused');
@@ -1177,5 +1259,68 @@ describe('SWARM 3 — AdvanceFisaCard & AlocaAvansModal Pastor UX', () => {
     expect(facturiHtml).toContain('aria-expanded="false"');
     expect(facturiHtml).not.toContain('Trimite dovada pe WhatsApp.');
     expect(facturiHtml).not.toContain('Reconectează contul de pe muntenia.e-utilitati.ro');
+  });
+
+  it('always shows provider name and leaves pre-advance & review-only bills unchecked by default in Aplică pe facturi', () => {
+    const src = makeSource({
+      providerName: 'ENGIE ROMANIA SA',
+      sourceIssueDate: '2025-06-05',
+      initialAmountBani: '617099',
+      remainingBani: '397340'
+    });
+    const preAdvInv = makeInv({
+      invoiceId: 'p1',
+      invoiceNumber: '11316574096',
+      providerName: 'ENGIE ROMANIA SA',
+      issueDate: '2025-03-12',
+      sumaBani: '53548',
+      remainingBani: '53548',
+      classification: 'PAYABLE'
+    });
+    const sharedReviewInv = makeInv({
+      invoiceId: 'p2',
+      invoiceNumber: 'SHARED-2026',
+      providerName: 'ENGIE ROMANIA SA',
+      issueDate: '2026-10-10',
+      sumaBani: '20000',
+      remainingBani: '20000',
+      classification: 'UNPAID_WITH_PROOF',
+      sharedSiblingLocations: ['102']
+    });
+    const normalPostInv = makeInv({
+      invoiceId: 'p3',
+      invoiceNumber: 'POST-2026',
+      providerName: 'ENGIE ROMANIA SA',
+      issueDate: '2026-12-10',
+      sumaBani: '15000',
+      remainingBani: '15000',
+      classification: 'PAYABLE'
+    });
+
+    const html = renderToStaticMarkup(
+      React.createElement(AdvanceFisaCard, {
+        source: src,
+        defaultPanel: 'apply',
+        invoices: [preAdvInv, sharedReviewInv, normalPostInv],
+        advanceAllocations: [],
+        advanceReconciliations: [],
+        onAllocateBatch: async () => ({ source: src, allocations: [], skippedInvoiceIds: [] })
+      })
+    );
+
+    // Provider name always shown on all 3 rows
+    expect(html.match(/ENGIE ROMANIA SA · Nr\./g)?.length).toBe(3);
+    // Amber caution pills present
+    expect(html).toContain('Emisă înainte de avans');
+    expect(html).toContain('Comună (De rezolvat)');
+    // Checkboxes: pre-advance and review-only UNCHECKED, normal post-advance CHECKED
+    const rows = html.split('class="advance-alloc-row"').slice(1);
+    expect(rows.length).toBe(3);
+    expect(rows[0]).toContain('11316574096');
+    expect(rows[0]).not.toMatch(/<input[^>]*checked=/);
+    expect(rows[1]).toContain('SHARED-2026');
+    expect(rows[1]).not.toMatch(/<input[^>]*checked=/);
+    expect(rows[2]).toContain('POST-2026');
+    expect(rows[2]).toMatch(/<input[^>]*checked=/);
   });
 });
